@@ -47,11 +47,11 @@ This repository implements an end-to-end formal verification flow for Register-T
 
 ### Run Unit Tests & Phase 0–1 Exit Gate
 ```bash
-# Compiler unit tests (false-loop per-output splitting + VHDL frontend)
-python3 -m pytest -v tests/test_compiler.py
+# Compiler unit tests (false-loop per-output splitting + VHDL frontend + $aldff)
+uv run pytest -v tests/test_compiler.py
 
-# Full Phase 0 (Lean bv_decide) + Phase 1 (40,000-cycle cocotb differential validation)
-python3 scripts/verify_phase0_1.py
+# Full Phase 0 (Lean bv_decide + axiom allowlist) + Phase 1 (40,000 post-reset cycles cocotb differential validation)
+uv run python scripts/verify_phase0_1.py
 ```
 
 ## Documentation

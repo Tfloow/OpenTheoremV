@@ -3,7 +3,10 @@ name = "theoremv"
 version = "0.1.0"
 description = "Open-source clean-room reproduction of QiMeng-TheoremV: Agentic Theorem Proving with Speculated IRs for Large-Scale RTL Formal Verification"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "cocotb>=2.1.0",
+    "pytest>=8.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["verification", "tests"]
