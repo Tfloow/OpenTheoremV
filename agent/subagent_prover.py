@@ -26,8 +26,8 @@ from verification.proof_audit import (
     scan_forbidden_tokens,
 )
 
-# Matches bv_decide counterexample hints like `a = 0xff#8` or `in_a = 255#8`
-_CEX_ASSIGN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(0x[0-9a-fA-F]+|\d+)(?:#\d+)?")
+# Matches bv_decide counterexample lines like `a = 0xff#8` or `in_a := 255#8`
+_CEX_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(0x[0-9a-fA-F]+|\d+)(?:#\d+)?\s*$")
 
 
 def module_to_lean_path(lean_dir: Path, module_name: str) -> Path:
@@ -39,16 +39,38 @@ def extract_counterexample_from_lean_output(
     output: str,
     operand_names: List[str],
 ) -> Optional[Dict[str, int]]:
-    """Best-effort extraction of concrete counterexample assignments from Lean/bv_decide output."""
-    found: Dict[str, int] = {}
+    """Extract concrete counterexample assignments from Lean/bv_decide output.
+
+    Scopes parsing to the counterexample assignment block (starting after
+    `found a counterexample`) so unrelated `var = val` text later in compiler
+    output cannot overwrite the real witness.
+    """
+    if not operand_names:
+        return None
     name_lookup = {n: n for n in operand_names}
     for n in operand_names:
         name_lookup[f"in_{n}"] = n
-    for m in _CEX_ASSIGN_RE.finditer(output):
-        raw_name, raw_val = m.group(1), m.group(2)
-        if raw_name in name_lookup:
-            found[name_lookup[raw_name]] = int(raw_val, 0)
-    if all(n in found for n in operand_names) and operand_names:
+
+    lines = output.splitlines()
+    start_idx = 0
+    for i, line in enumerate(lines):
+        if "found a counterexample" in line.lower():
+            start_idx = i + 1
+            break
+
+    found: Dict[str, int] = {}
+    started_block = False
+    for line in lines[start_idx:]:
+        m = _CEX_LINE_RE.match(line)
+        if m:
+            started_block = True
+            raw_name, raw_val = m.group(1), m.group(2)
+            if raw_name in name_lookup and name_lookup[raw_name] not in found:
+                found[name_lookup[raw_name]] = int(raw_val, 0)
+        elif started_block:
+            break
+
+    if all(n in found for n in operand_names):
         return found
     return None
 
@@ -67,6 +89,10 @@ def _prove_single_edge(
     if edge.fingerprint and edge.fingerprint in proof_cache:
         cached = proof_cache[edge.fingerprint]
         if cached.status == "proved":
+            cached_path = module_to_lean_path(lean_dir, cached.lean_module)
+            if not cached_path.exists() and cached.proof_code:
+                cached_path.parent.mkdir(parents=True, exist_ok=True)
+                cached_path.write_text(cached.proof_code, encoding="utf-8")
             return (
                 EdgeProofResult(
                     edge_key=edge.edge_key,
@@ -102,9 +128,11 @@ def _prove_single_edge(
     proof_path.parent.mkdir(parents=True, exist_ok=True)
     proof_path.write_text(proof_code, encoding="utf-8")
 
-    # Static forbidden-token check before invoking Lean
-    forbidden = scan_forbidden_tokens(proof_path.parent, repo_root=lean_dir.parent)
-    file_forbidden = [h for h in forbidden if proof_path.name in h]
+    # Static forbidden-token check before invoking Lean (strict path prefix match)
+    repo_root = lean_dir.parent
+    proof_rel = proof_path.relative_to(repo_root) if proof_path.is_relative_to(repo_root) else proof_path
+    forbidden = scan_forbidden_tokens(proof_path.parent, repo_root=repo_root)
+    file_forbidden = [h for h in forbidden if h.startswith(f"{proof_rel}:")]
     if file_forbidden:
         return (
             EdgeProofResult(
@@ -153,7 +181,7 @@ def _prove_single_edge(
         combined = f"{build_res.stdout}\n{build_res.stderr}"
         op_names = [p.name for p in task.protocol.operand_ports]
         cex = extract_counterexample_from_lean_output(combined, op_names)
-        if cex is not None or "counterexample" in combined.lower():
+        if cex is not None or "found a counterexample" in combined.lower():
             return (
                 EdgeProofResult(
                     edge_key=edge.edge_key,

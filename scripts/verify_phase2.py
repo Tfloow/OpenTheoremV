@@ -453,7 +453,7 @@ endmodule
             rtl_files=[BENCH_DIR / "shift_add_mul.v"],
             miter_sv=mul_miter_v,
             miter_top="miter_mul",
-            depth=12,
+            depth=13,
             timeout_s=30.0,
         ),
         run_sby_bmc(
@@ -461,7 +461,7 @@ endmodule
             rtl_files=[BENCH_DIR / "restoring_div.sv"],
             miter_sv=div_miter_sv,
             miter_top="miter_div",
-            depth=12,
+            depth=13,
             timeout_s=30.0,
         ),
         run_sby_bmc(
@@ -469,8 +469,9 @@ endmodule
             rtl_files=[BENCH_DIR / "shift_add_mul_vhdl.vhd"],
             miter_sv=mul_miter_vhdl,
             miter_top="miter_mul",
-            depth=12,
+            depth=13,
             timeout_s=30.0,
+            vhdl_top="shift_add_mul_vhdl",
         ),
     ]
 
@@ -512,14 +513,18 @@ def run_no_ir_baseline(task: VerificationTask) -> dict:
 
 
 def _render_markdown(report: dict) -> str:
+    p2_thms = sum(r["metrics"]["theorem_count"] for r in report["tasks"])
+    p2_loc = sum(r["metrics"]["proof_loc"] for r in report["tasks"])
     lines = [
         "# Phase 2 Verification Report (Speculated IR Prover & Closed-Loop Repair)",
         "",
         f"- **Overall Status**: `{'PASS' if report['all_passed'] else 'FAIL'}`",
+        f"- **Backend**: `{report.get('backend', 'scripted')}` (deterministic CI backend reports `0` LLM tokens)",
         f"- **Total Wall-Clock Time**: `{report['total_wall_clock_s']}s`",
+        f"- **Phase 2 Proofs**: `{p2_thms}` theorems, `{p2_loc}` LoC (0 `sorry`/`admit`/custom axioms)",
         f"- **Full-Repo Lean Proof Audit**: `{'PASS' if report['global_audit']['passed'] else 'FAIL'}` "
-        f"(`{report['global_audit']['theorem_count']}` theorems, `{report['global_audit']['proof_loc']}` LoC, "
-        f"`0` `sorry`/`admit`/custom axioms)",
+        f"(`{report['global_audit']['theorem_count']}` theorems including Phase 0 `SmokeTest.lean`, "
+        f"`{report['global_audit']['proof_loc']}` LoC, `0` `sorry`/`admit`/custom axioms)",
         "",
         "## Controlled Benchmarks (Speculated IR Prover)",
         "",
@@ -608,7 +613,8 @@ def main() -> int:
     all_passed = True
     for task in tasks:
         print(f"\n=== Phase 2 Task: {task.task_id} ({task.top}) ===")
-        rep = orchestrator.verify(task, enable_repair=True)
+        work_rtl_dir = BENCH_DIR / "repaired" if task.task_id == "shift_add_mul_buggy_repair" else None
+        rep = orchestrator.verify(task, enable_repair=True, work_rtl_dir=work_rtl_dir)
         print(
             f"-> {rep.task_id}: status={rep.metrics.proof_status}, passed={rep.passed}, "
             f"chain={' ≡ '.join(rep.ir_chain)}, reused={rep.metrics.reused_edge_proofs}, "
@@ -647,6 +653,7 @@ def main() -> int:
 
     report = {
         "all_passed": all_passed,
+        "backend": args.backend,
         "total_wall_clock_s": round(time.perf_counter() - t_all, 3),
         "tasks": task_reports,
         "sby_baselines": [asdict(s) for s in sby_results],

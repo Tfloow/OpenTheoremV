@@ -38,6 +38,7 @@ def run_sby_bmc(
     miter_top: str,
     depth: int = 12,
     timeout_s: float = 30.0,
+    vhdl_top: Optional[str] = None,
 ) -> SbyBaselineResult:
     """Run SymbiYosys bounded model checking (`smtbmc z3`) on a miter wrapping `rtl_files`."""
     files = [Path(f).resolve() for f in rtl_files]
@@ -49,7 +50,7 @@ def run_sby_bmc(
         for f in files:
             if f.suffix.lower() in {".vhd", ".vhdl"}:
                 v_out = tmp_dir / f"{f.stem}_ghdl.v"
-                synthesize_vhdl_to_verilog([f], top=f.stem, out_verilog=v_out)
+                synthesize_vhdl_to_verilog([f], top=vhdl_top or f.stem, out_verilog=v_out)
                 verilog_sources.append(v_out)
             else:
                 dst = tmp_dir / f.name

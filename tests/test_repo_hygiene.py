@@ -75,28 +75,50 @@ def test_pyproject_declares_core_dependencies_and_uv_lock_exists():
     assert (REPO_ROOT / "uv.lock").exists(), "Run `uv lock` so uv.lock stays checked in"
 
 
+def _extract_string_values(node: ast.AST, str_env: dict[str, str]) -> list[str]:
+    """Collect string values from constants, f-strings, lists/tuples, and tracked variables."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            parts.extend(_extract_string_values(v, str_env))
+        return ["".join(parts)] if parts else []
+    if isinstance(node, ast.FormattedValue):
+        return _extract_string_values(node.value, str_env)
+    if isinstance(node, ast.Name) and node.id in str_env:
+        return [str_env[node.id]]
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: list[str] = []
+        for elt in node.elts:
+            out.extend(_extract_string_values(elt, str_env))
+        return out
+    return []
+
+
+def find_proprietary_eda_hits(tree: ast.AST, rel_path: str = "<string>") -> list[str]:
+    """Scan a Python AST for proprietary EDA invocations across args, kwargs, f-strings, and vars."""
+    str_env: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                str_env[node.targets[0].id] = node.value.value
+
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                for val in _extract_string_values(arg, str_env):
+                    if PROPRIETARY_CMD_RE.search(val):
+                        hits.append(f"{rel_path}:{node.lineno}: proprietary EDA token in call arg {val!r}")
+    return hits
+
+
 def test_no_proprietary_eda_invocations_in_python_sources():
     """Enforce AGENTS.md Contract #1 (Zero Proprietary EDA) across compiler/, verification/, agent/, scripts/."""
     hits: list[str] = []
     for folder in ("compiler", "verification", "agent", "scripts"):
         for py_file in sorted((REPO_ROOT / folder).rglob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    # Inspect string literal arguments to subprocess/command calls
-                    for arg in node.args:
-                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                            if PROPRIETARY_CMD_RE.search(arg.value):
-                                hits.append(
-                                    f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: "
-                                    f"proprietary EDA token in call arg {arg.value!r}"
-                                )
-                        elif isinstance(arg, (ast.List, ast.Tuple)):
-                            for elt in arg.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                    if PROPRIETARY_CMD_RE.search(elt.value):
-                                        hits.append(
-                                            f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}: "
-                                            f"proprietary EDA token in command list {elt.value!r}"
-                                        )
+            hits.extend(find_proprietary_eda_hits(tree, str(py_file.relative_to(REPO_ROOT))))
     assert not hits, f"Proprietary EDA invocations are forbidden (AGENTS.md Contract #1): {hits}"

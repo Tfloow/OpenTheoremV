@@ -19,13 +19,16 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 ALLOWED_STD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
-LRAT_AXIOM_RE = re.compile(r"^.*\._native\.bv_decide\.ax_\d+_\d+$")
+LRAT_AXIOM_RE = re.compile(r"^TheoremV\.[A-Za-z0-9_.']+\._native\.bv_decide\.ax_\d+_\d+$")
 AXIOM_BLOCK_RE = re.compile(
     r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]",
     re.MULTILINE | re.DOTALL,
 )
 FORBIDDEN_TOKEN_RE = re.compile(r"\b(sorry|admit|axiom)\b")
-THEOREM_DECL_RE = re.compile(r"^\s*(?:private\s+|protected\s+)?(theorem|lemma)\s+", re.MULTILINE)
+THEOREM_DECL_RE = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?(?:@\[[^\]]*\]\s*)*(theorem|lemma)\s+",
+    re.MULTILINE,
+)
 
 
 def lean_env() -> dict:
@@ -106,6 +109,17 @@ def strip_lean_comments(text: str) -> str:
             i += 2
             continue
 
+        if ch == "'":
+            # Skip Lean character literals like `'"'` or `'\''` so they do not toggle string mode
+            if i + 2 < n and text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
+                out.append("    ")
+                i += 4
+                continue
+            if i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+                out.append("   ")
+                i += 3
+                continue
+
         if ch == '"':
             in_string = True
             out.append(" ")
@@ -161,7 +175,8 @@ def discover_proof_files(lean_src_dir: Path) -> List[Path]:
     """Find every non-generated `.lean` file under `lean_src_dir` declaring >= 1 theorem/lemma."""
     proof_files: List[Path] = []
     for lean_file in sorted(lean_src_dir.rglob("*.lean")):
-        if "Generated" in lean_file.relative_to(lean_src_dir).parts:
+        rel_parts = lean_file.relative_to(lean_src_dir).parts
+        if rel_parts and rel_parts[0] == "Generated":
             continue
         if count_theorems(lean_file.read_text(encoding="utf-8")) > 0:
             proof_files.append(lean_file)

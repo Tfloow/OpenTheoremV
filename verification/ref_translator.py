@@ -76,19 +76,24 @@ class _PyToLeanExprEmitter(ast.NodeVisitor):
             return "true" if node.value else "false"
         if isinstance(node, ast.UnaryOp):
             operand = self.emit(node.operand)
-            if isinstance(node.op, ast.Invert):
-                return f"(~~~({operand}))"
             if isinstance(node.op, ast.Not):
                 return f"(!({operand}))"
-            if isinstance(node.op, ast.USub):
-                return f"(-({operand}))"
+            if isinstance(node.op, (ast.Invert, ast.USub)):
+                raise ValueError(
+                    f"Unsupported unary operator {type(node.op).__name__} on unbounded Python int; "
+                    "cannot lower safely to Lean Nat"
+                )
             raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
         if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Sub):
+                raise ValueError(
+                    "Unsupported binary operator Sub on unbounded Python int; "
+                    "Lean Nat subtraction saturates at 0 (use explicit BitVec/Int lowering)"
+                )
             left = self.emit(node.left)
             right = self.emit(node.right)
             op_map = {
                 ast.Add: "+",
-                ast.Sub: "-",
                 ast.Mult: "*",
                 ast.FloorDiv: "/",
                 ast.Mod: "%",
@@ -177,11 +182,16 @@ def _emit_stmt_block(
             ]
             lines.append(f"{indent}{{ " + ", ".join(fields) + " }")
         elif isinstance(stmt, ast.If):
+            if not stmt.orelse:
+                raise ValueError("`if` statement in Python REF must have an `else` branch")
+            if not (stmt.body and isinstance(stmt.body[-1], ast.Return)) or not isinstance(stmt.orelse[-1], ast.Return):
+                raise ValueError(
+                    "`if`/`else` branches in Python REF must each end with `return` "
+                    "(use conditional expressions `a if cond else b` for local assignments)"
+                )
             cond = emitter.emit(stmt.test)
             lines.append(f"{indent}if {cond} then")
             lines.extend(_emit_stmt_block(stmt.body, emitter, outputs, indent + "  "))
-            if not stmt.orelse:
-                raise ValueError("`if` statement in Python REF must have an `else` branch")
             lines.append(f"{indent}else")
             lines.extend(_emit_stmt_block(stmt.orelse, emitter, outputs, indent + "  "))
         else:

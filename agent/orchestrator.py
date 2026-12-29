@@ -334,13 +334,15 @@ class TheoremVOrchestrator:
         forbidden: List[str] = []
         total_loc = 0
         total_thms = 0
+        repo_root = self.lean_dir.parent
         for pf in proof_files:
             if pf.exists():
                 txt = pf.read_text(encoding="utf-8")
                 total_loc += sum(1 for ln in txt.splitlines() if ln.strip())
                 total_thms += count_theorems(txt)
+                pf_rel = pf.relative_to(repo_root) if pf.is_relative_to(repo_root) else pf
                 forbidden.extend(
-                    h for h in scan_forbidden_tokens(pf.parent, repo_root=self.lean_dir.parent) if pf.name in h
+                    h for h in scan_forbidden_tokens(pf.parent, repo_root=repo_root) if h.startswith(f"{pf_rel}:")
                 )
 
         passed = (
@@ -507,6 +509,8 @@ class TheoremVOrchestrator:
                 for e, res in zip(edges, edge_results):
                     e.status = res.status
                     e.proof_code = res.proof_code
+                    e.lean_module = res.lean_module
+                    e.theorem_name = res.theorem_name
                     e.build_s = res.build_s
                     e.error_message = res.error_message
                     e.counterexample = res.counterexample

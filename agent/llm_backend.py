@@ -205,10 +205,15 @@ class GeminiAGYBackend:
 
     @staticmethod
     def _extract_code_block(text: str, lang: str = "lean") -> str:
-        marker = f"```{lang}"
-        if marker in text:
-            body = text.split(marker, 1)[1]
-            return body.split("```", 1)[0].strip() + "\n"
+        import re
+
+        if lang:
+            m = re.search(rf"```{re.escape(lang)}[ \t]*\r?\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+            if m:
+                return m.group(1).strip() + "\n"
+        m = re.search(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)```", text, re.DOTALL)
+        if m:
+            return m.group(1).strip() + "\n"
         if "```" in text:
             body = text.split("```", 1)[1]
             return body.split("```", 1)[0].strip() + "\n"

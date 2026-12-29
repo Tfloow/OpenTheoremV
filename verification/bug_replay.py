@@ -105,13 +105,16 @@ def confirm_bug_in_sim(
 
     out_idx = {name: i for i, name in enumerate(protocol.rtl_output_order)}
 
-    # Locate the observation cycle: first post-launch cycle where `done == 1`, else final cycle
+    # Locate the observation cycle: first post-launch cycle where `done == 1`
+    done_seen = True
     obs_row = sim_rows[-1]
     if protocol.done_port is not None and protocol.done_port in out_idx:
+        done_seen = False
         done_i = out_idx[protocol.done_port]
         for row in sim_rows[warmup_cycles + 1 :]:
             if row[done_i] == 1:
                 obs_row = row
+                done_seen = True
                 break
 
     rtl_outputs = {
@@ -120,9 +123,17 @@ def confirm_bug_in_sim(
     }
     ref_outputs = task.ref_spec.func(**trigger_inputs)
 
-    confirmed = rtl_outputs != ref_outputs
+    confirmed = (not done_seen) or (rtl_outputs != ref_outputs)
     elapsed_s = round(time.perf_counter() - t0, 3)
-    repro = _render_minimal_repro_script(task, trigger_inputs, rtl_outputs, ref_outputs) if confirmed else None
+    if confirmed:
+        repro = _render_minimal_repro_script(task, trigger_inputs, rtl_outputs, ref_outputs)
+        if not done_seen:
+            repro += (
+                f"# Handshake fault: `{protocol.done_port}` never asserted after "
+                f"{protocol.latency_cycles} post-launch cycles.\n"
+            )
+    else:
+        repro = None
 
     return BugConfirmationResult(
         confirmed=confirmed,
