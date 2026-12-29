@@ -31,7 +31,7 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 2. **Proof trust base.** Enforced by `verification/proof_audit.py` and `tests/test_proof_audit.py`.
 3. **Translator soundness gate.** Every compiled Lean 4 RTL model must pass bit-exact cocotb differential validation over at least 10,000 cycles with 0 mismatches before proof search begins.
 4. **Confirmed bug standard.** Reproduce any reported RTL defect on the original unmodified RTL using cocotb against the native reference model.
-5. **Sequential commits.** Commit changes sequentially in atomic commits after each milestone or change set.
+5. **Sequential commits.** Commit changes sequentially in atomic commits after each milestone or change set. Keep main clean, use dedicated branch for fixes, new features, phases implementations, ... Once a milestone/fix/... is ready, push the branch, open a PR, explain what you did using `/teach` skill. For smaller code fix, use main, for proof of concept and scratch code use a working tree.
 
 ## Rules and enforcement
 
