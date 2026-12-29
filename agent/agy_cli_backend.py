@@ -15,8 +15,8 @@ Architecture:
   subsequent planner turns (`revise_ir`, `subdivide_edge`, `diagnose_and_patch`).
 - Isolated parallel Prover Agents: each `prove_edge` runs a fresh `agy -p`
   subprocess without `--conversation`, using `prover_model` (`gemini-helium`).
-- Safety: runs with `--sandbox --disable-slash-commands --mode plan` by default
-  so CLI agents cannot mutate canonical `lean/` or `benchmarks/` files;
+- Safety: runs with `--sandbox --disable-slash-commands` by default (and
+  optional `--mode` when configured) so CLI agents run in a restricted sandbox;
   `agent/orchestrator.py` and `agent/subagent_prover.py` remain sole owners of
   file writes and Lean kernel audits.
 """
@@ -25,11 +25,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import shutil
+import tempfile
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("theoremv.agy_cli")
 
 from agent.llm_backend import (
     AgentSession,
@@ -51,7 +57,8 @@ DEFAULT_CLI_PLANNER_MODEL = "gemini-4-neon"
 DEFAULT_CLI_PROVER_MODEL = "gemini-helium"
 DEFAULT_CLI_EFFORT = "high"
 
-_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+_EFFORT_SUFFIXES = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
+_MAX_ARGV_PROMPT_BYTES = 65_536
 
 SubprocessRunner = Callable[[List[str], Path, float], Awaitable[Tuple[int, str, str]]]
 
@@ -66,6 +73,68 @@ def normalize_cli_model(model: str, effort: str = DEFAULT_CLI_EFFORT) -> str:
     return f"{m}-{effort}"
 
 
+def _extract_json_payload(raw: str) -> Optional[Dict[str, Any]]:
+    """Extract the final JSON object from single JSON, NDJSON, or prefixed pretty JSON."""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Try NDJSON line-by-line from the end first (fast path for `stream-json`).
+    payload: Optional[Dict[str, Any]] = None
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            if obj.get("event") == "result" or "response" in obj or "result" in obj:
+                return obj
+            if payload is None:
+                payload = obj
+    if payload is not None:
+        return payload
+
+    # Fallback: scan for pretty-printed multi-line JSON objects after leading log lines.
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = raw.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
+            payload = obj
+        idx = end
+    return payload
+
+
+def _extract_cli_error(payload: Dict[str, Any]) -> Optional[str]:
+    result_obj = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    for container in (result_obj, payload):
+        err = container.get("error")
+        if err:
+            return str(err)
+        if container.get("is_error") is True:
+            msg = container.get("result") if isinstance(container.get("result"), str) else container.get("response")
+            return str(msg or "Antigravity CLI returned is_error=true")
+        status = str(container.get("status") or "").upper()
+        if status in ("ERROR", "FAILED"):
+            return f"Antigravity CLI returned status={status}"
+        if str(container.get("finished_reason") or "").lower() == "error":
+            return "Antigravity CLI finished_reason=error"
+    return None
+
+
 def parse_agy_cli_output(stdout: str) -> Tuple[str, Optional[str], TokenUsage]:
     """Parse `agy -p --output-format json` (or `stream-json` NDJSON) output.
 
@@ -75,39 +144,29 @@ def parse_agy_cli_output(stdout: str) -> Tuple[str, Optional[str], TokenUsage]:
     if not raw:
         return "", None, TokenUsage()
 
-    payload: Optional[Dict[str, Any]] = None
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except json.JSONDecodeError:
-        # Handle NDJSON (`stream-json`) or leading log lines before a JSON object
-        for line in reversed(raw.splitlines()):
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                if obj.get("event") == "result" or "response" in obj or "result" in obj:
-                    payload = obj
-                    break
-                if payload is None:
-                    payload = obj
-
+    payload = _extract_json_payload(raw)
     if payload is None:
         return raw, None, TokenUsage()
 
-    result_obj = payload.get("result") if isinstance(payload.get("result"), dict) else payload
-    text = str(
-        result_obj.get("response")
-        or result_obj.get("text")
-        or result_obj.get("content")
-        or payload.get("response")
-        or ""
-    )
+    result_val = payload.get("result")
+    if isinstance(result_val, dict):
+        result_obj = result_val
+        text = str(
+            result_obj.get("response")
+            or result_obj.get("text")
+            or result_obj.get("content")
+            or payload.get("response")
+            or ""
+        )
+    else:
+        result_obj = payload
+        text = str(
+            payload.get("response")
+            or payload.get("text")
+            or payload.get("content")
+            or (result_val if isinstance(result_val, str) else "")
+            or ""
+        )
     conv_id = result_obj.get("conversation_id") or payload.get("conversation_id")
     conv_id_str = str(conv_id) if conv_id else None
 
@@ -121,6 +180,57 @@ def parse_agy_cli_output(stdout: str) -> Tuple[str, Optional[str], TokenUsage]:
     return text, conv_id_str, usage
 
 
+def _log_stream_event(line: str, label: str) -> None:
+    """Emit concise real-time progress logs for `agy --output-format stream-json` NDJSON lines."""
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(obj, dict):
+        return
+    ev = obj.get("event")
+    if ev == "init":
+        init_info = obj.get("init") or {}
+        cid = str(obj.get("conversation_id") or "")[:8]
+        logger.info("[%s] init model=%s conv=%s", label, init_info.get("model", "?"), cid)
+    elif ev == "step_update":
+        su = obj.get("step_update") or {}
+        state = su.get("state", "")
+        step_type = su.get("step_type", "")
+        idx = su.get("step_index", "?")
+        # Log completed steps and non-streaming tool/action starts so stdout stays readable
+        if state == "DONE":
+            dur = su.get("duration_seconds")
+            usage = su.get("usage") or {}
+            tot = usage.get("total_tokens")
+            extra = []
+            if dur is not None:
+                extra.append(f"{float(dur):.1f}s")
+            if tot:
+                extra.append(f"tokens={tot}")
+            suffix = f" ({', '.join(extra)})" if extra else ""
+            logger.info("[%s] step #%s %s DONE%s", label, idx, step_type, suffix)
+        elif state == "ACTIVE" and step_type not in ("agent_response", "user_input", ""):
+            logger.info("[%s] step #%s %s ACTIVE", label, idx, step_type)
+    elif ev == "result":
+        res = obj.get("result") or {}
+        usage = res.get("usage") or {}
+        logger.info(
+            "[%s] result status=%s turns=%s dur=%.1fs tokens=%sin/%sout/%sthink/%scache",
+            label,
+            res.get("status", "?"),
+            res.get("num_turns", "?"),
+            float(res.get("duration_seconds") or 0.0),
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("output_tokens") or 0),
+            int(usage.get("thinking_tokens") or 0),
+            int(usage.get("cache_read_tokens") or 0),
+        )
+
+
 async def _default_subprocess_runner(
     cmd: List[str],
     cwd: Path,
@@ -132,13 +242,49 @@ async def _default_subprocess_runner(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    assert proc.stdout is not None and proc.stderr is not None
+    # Give `agy --print-timeout` a 15s grace buffer to flush its final JSON cleanly
+    hard_timeout = timeout_s + 15.0 if timeout_s > 0 else None
+    deadline = (time.monotonic() + hard_timeout) if hard_timeout is not None else None
+    model_arg = next((cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--model"), "agy")
+    label = f"agy-cli:{model_arg}"
+
+    stdout_lines: List[str] = []
+    stderr_task = asyncio.create_task(proc.stderr.read())
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        while True:
+            remaining = (deadline - time.monotonic()) if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError(f"`{' '.join(cmd[:4])} ...` timed out after {timeout_s}s")
+            try:
+                line_b = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            except (TimeoutError, asyncio.TimeoutError):
+                raise TimeoutError(f"`{' '.join(cmd[:4])} ...` timed out after {timeout_s}s")
+            if not line_b:
+                break
+            line = line_b.decode("utf-8", errors="replace")
+            stdout_lines.append(line)
+            _log_stream_event(line, label)
+
+        remaining = (deadline - time.monotonic()) if deadline is not None else None
+        await asyncio.wait_for(proc.wait(), timeout=max(1.0, remaining) if remaining is not None else None)
+        stderr_b = await stderr_task
     except (TimeoutError, asyncio.TimeoutError):
-        proc.kill()
-        await proc.communicate()
+        logger.warning("[%s] timed out after %.0fs; killing subprocess", label, timeout_s)
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
         raise TimeoutError(f"`{' '.join(cmd[:4])} ...` timed out after {timeout_s}s")
-    return proc.returncode or 0, stdout_b.decode("utf-8", errors="replace"), stderr_b.decode("utf-8", errors="replace")
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        raise
+    return proc.returncode or 0, "".join(stdout_lines), stderr_b.decode("utf-8", errors="replace")
 
 
 @dataclass(frozen=True)
@@ -151,7 +297,7 @@ class AGYCLIConfig:
     agy_bin: str = "agy"
     mode: Optional[str] = None
     sandbox: bool = True
-    edge_timeout_s: float = 120.0
+    edge_timeout_s: float = 300.0
     extra_args: Tuple[str, ...] = ()
 
 
@@ -166,7 +312,7 @@ def build_agy_cli_command(
     cmd: List[str] = [
         config.agy_bin,
         "--output-format",
-        "json",
+        "stream-json",
         "--disable-slash-commands",
         "--model",
         normalize_cli_model(model, effort=config.effort),
@@ -176,7 +322,7 @@ def build_agy_cli_command(
     if config.sandbox:
         cmd.append("--sandbox")
     if config.edge_timeout_s > 0:
-        cmd.extend(["--print-timeout", f"{int(config.edge_timeout_s)}s"])
+        cmd.extend(["--print-timeout", f"{max(1, math.ceil(config.edge_timeout_s))}s"])
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
     if config.extra_args:
@@ -208,22 +354,61 @@ class _AGYCLISession:
         model: str,
         prompt: str,
         is_planner: bool,
+        action: str = "chat",
+        allow_empty: bool = False,
     ) -> Tuple[str, TokenUsage]:
         conv_id = self._planner_conversation_id if is_planner else None
-        cmd = build_agy_cli_command(
-            config=self._config,
-            model=model,
-            prompt=prompt,
-            conversation_id=conv_id,
+        role = "planner" if is_planner else "prover"
+        logger.info(
+            "[%s] %s start (model=%s, conv=%s, timeout=%.0fs)",
+            role,
+            action,
+            normalize_cli_model(model, effort=self._config.effort),
+            (conv_id[:8] if conv_id else "new"),
+            self._config.edge_timeout_s,
         )
-        rc, stdout, stderr = await self._runner(cmd, self._workspace_dir, self._config.edge_timeout_s)
+        prompt_file: Optional[Path] = None
+        effective_prompt = prompt
+        if len(prompt.encode("utf-8")) > _MAX_ARGV_PROMPT_BYTES:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".theoremv_cli_prompt_",
+                suffix=".md",
+                dir=str(self._workspace_dir),
+            )
+            prompt_file = Path(tmp_name)
+            with open(fd, "w", encoding="utf-8") as fh:
+                fh.write(prompt)
+            effective_prompt = (
+                f"Read and follow the complete verification prompt in `{prompt_file.name}` "
+                f"in the workspace root."
+            )
+
+        try:
+            cmd = build_agy_cli_command(
+                config=self._config,
+                model=model,
+                prompt=effective_prompt,
+                conversation_id=conv_id,
+            )
+            rc, stdout, stderr = await self._runner(cmd, self._workspace_dir, self._config.edge_timeout_s)
+        finally:
+            if prompt_file is not None:
+                prompt_file.unlink(missing_ok=True)
+
         if rc != 0:
             raise RuntimeError(
                 f"Antigravity CLI exited with code {rc}: {stderr.strip() or stdout.strip()[:400]}"
             )
+        payload = _extract_json_payload(stdout.strip()) if stdout.strip() else None
+        if payload is not None:
+            cli_err = _extract_cli_error(payload)
+            if cli_err:
+                raise RuntimeError(f"Antigravity CLI error: {cli_err}")
         text, new_conv_id, usage = parse_agy_cli_output(stdout)
         if is_planner and new_conv_id:
             self._planner_conversation_id = new_conv_id
+        if not text.strip() and not allow_empty:
+            raise RuntimeError("Antigravity CLI returned an empty response.")
         return text, usage
 
     async def propose_ir_chain(
@@ -233,7 +418,9 @@ class _AGYCLISession:
         ref_node: IRNode,
     ) -> Tuple[List[IRNode], TokenUsage]:
         prompt = build_propose_ir_prompt(task, duv_node, ref_node, mention_check_tool=False)
-        raw, usage = await self._invoke(model=self._config.planner_model, prompt=prompt, is_planner=True)
+        raw, usage = await self._invoke(
+            model=self._config.planner_model, prompt=prompt, is_planner=True, action=f"propose_ir({task.top})"
+        )
         code = extract_code_block(raw, "lean")
         return [make_proposed_ir1(task, code, "AGY CLI-proposed Speculated IR")], usage
 
@@ -248,7 +435,9 @@ class _AGYCLISession:
         if target is None:
             return chain, TokenUsage()
         prompt = build_revise_ir_prompt(target, feedback, mention_check_tool=False)
-        raw, usage = await self._invoke(model=self._config.planner_model, prompt=prompt, is_planner=True)
+        raw, usage = await self._invoke(
+            model=self._config.planner_model, prompt=prompt, is_planner=True, action=f"revise_ir({target.node_id})"
+        )
         return replace_ir_in_chain(chain, target, extract_code_block(raw, "lean")), usage
 
     async def subdivide_edge(
@@ -262,7 +451,12 @@ class _AGYCLISession:
         rhs = next(n for n in chain if n.node_id == timed_out_edge.rhs_id)
         new_id = f"IR_sub_{len(chain)}"
         prompt = build_subdivide_edge_prompt(task, lhs, rhs, new_id, timeout_report, mention_check_tool=False)
-        raw, usage = await self._invoke(model=self._config.planner_model, prompt=prompt, is_planner=True)
+        raw, usage = await self._invoke(
+            model=self._config.planner_model,
+            prompt=prompt,
+            is_planner=True,
+            action=f"subdivide({timed_out_edge.edge_key}->{new_id})",
+        )
         return insert_subdivided_ir(task, chain, lhs, rhs, new_id, extract_code_block(raw, "lean")), usage
 
     async def prove_edge(
@@ -273,7 +467,9 @@ class _AGYCLISession:
         edge: ProofEdge,
     ) -> Tuple[str, TokenUsage]:
         prompt = build_prove_edge_prompt(lhs, rhs, edge, mention_check_tool=False)
-        raw, usage = await self._invoke(model=self._config.prover_model, prompt=prompt, is_planner=False)
+        raw, usage = await self._invoke(
+            model=self._config.prover_model, prompt=prompt, is_planner=False, action=f"prove({edge.edge_key})"
+        )
         return extract_code_block(raw, "lean"), usage
 
     async def diagnose_and_patch(
@@ -283,7 +479,13 @@ class _AGYCLISession:
         rtl_source: str,
     ) -> Tuple[Optional[Tuple[Path, str, str]], TokenUsage]:
         prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source)
-        raw, usage = await self._invoke(model=self._config.planner_model, prompt=prompt, is_planner=True)
+        raw, usage = await self._invoke(
+            model=self._config.planner_model,
+            prompt=prompt,
+            is_planner=True,
+            action=f"diagnose_and_patch({task.top})",
+            allow_empty=True,
+        )
         patched = extract_code_block(raw, "")
         if not patched.strip():
             return None, usage

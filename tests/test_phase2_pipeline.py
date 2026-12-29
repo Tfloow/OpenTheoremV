@@ -257,6 +257,14 @@ def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
         assert good["audited_theorems"] == {"ok": []}
         assert good["disallowed_axioms"] == {}
 
+        # Regression test: helper theorems + #print axioms on main theorem must pass
+        with_helper = json.loads(
+            tool("private theorem helper : True := trivial\ntheorem main_thm : True := helper\n#print axioms main_thm\n")
+        )
+        assert with_helper["ok"] is True
+        assert with_helper["audited_theorems"] == {"main_thm": []}
+        assert with_helper["disallowed_axioms"] == {}
+
 
 def test_extract_code_block_picks_final_block_and_handles_empty():
     from agent.llm_backend import extract_code_block
@@ -325,7 +333,9 @@ def test_agy_session_cancels_on_timeout_handles_budget_stop_and_cleans_save_dir(
         async def chat(self, prompt: str):
             if mode[0] == "slow":
                 return FakeResp(delay=2.0)
-            return FakeResp(body="", stop_reason=StopReason.MAX_MODEL_CALLS_EXCEEDED)
+            if mode[0] == "empty":
+                return FakeResp(body="", stop_reason=None)
+            return FakeResp(body="```lean\ndraft\n```", stop_reason=StopReason.MAX_MODEL_CALLS_EXCEEDED)
 
     task = build_phase2_tasks(soundness_cycles=10_000)[3]
     duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
@@ -342,7 +352,10 @@ def test_agy_session_cancels_on_timeout_handles_budget_stop_and_cleans_save_dir(
             mode[0] = "budget"
             with pytest.raises(RuntimeError, match="MAX_MODEL_CALLS_EXCEEDED"):
                 await session.propose_ir_chain(task, duv, ref)
+            with pytest.raises(RuntimeError, match="MAX_MODEL_CALLS_EXCEEDED"):
+                await session.diagnose_and_patch(task, bug, "module m; endmodule")
 
+            mode[0] = "empty"
             patch_res, _ = await session.diagnose_and_patch(task, bug, "module m; endmodule")
             assert patch_res is None
 
@@ -402,6 +415,242 @@ def test_prove_edges_parallel_enforces_timeout_handles_errors_and_rejects_empty_
             assert not cache
 
     asyncio.run(_run())
+
+
+def test_agy_hardening_regressions():
+    """Regression suite for real Conversation.cancel, single deadline, fallback lock/timeout, CLI parsing, and prover audit."""
+    import asyncio
+    import json
+    import os
+    import signal
+    import stat
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    from unittest.mock import patch
+    import pytest
+    from google.antigravity import types
+    from google.antigravity.connections import connection as conn_lib
+    from google.antigravity.conversation.conversation import Conversation
+    from agent.agy_backend import AGYConfig, _AGYSession, make_check_lean_candidate_tool
+    from agent.agy_cli_backend import (
+        AGYCLIConfig,
+        AntigravityCLIBackend,
+        build_agy_cli_command,
+        normalize_cli_model,
+        parse_agy_cli_output,
+    )
+    from agent.llm_backend import FallbackAgentBackend, TokenUsage, extract_code_block
+    from agent.subagent_prover import prove_edges_parallel
+    from scripts import verify_phase2
+
+    # 1. extract_code_block: lean4, unclosed fence, empty fence, inline backticks
+    assert extract_code_block("```lean\ndraft\n```\n```lean4\nfinal\n```\n", "lean") == "final\n"
+    assert extract_code_block("```lean\ntheorem x : True := trivial\n", "lean") == "theorem x : True := trivial\n"
+    assert extract_code_block("```lean\n   \n```\n", "lean") == ""
+    assert extract_code_block("Return ```lean``` block:\nimport Std\n", "lean") != "lean\n"
+
+    # 2. CLI command/parsing: sub-second timeout, -max/-none, pretty JSON with prefix, string result
+    cmd_sub = build_agy_cli_command(config=AGYCLIConfig(edge_timeout_s=0.5), model="gemini-4-neon", prompt="hi")
+    assert cmd_sub[cmd_sub.index("--print-timeout") + 1] == "1s"
+    assert normalize_cli_model("gemini-4-neon-max") == "gemini-4-neon-max"
+    assert normalize_cli_model("gemini-4-neon-none") == "gemini-4-neon-none"
+
+    pretty = json.dumps(
+        {"conversation_id": "c1", "status": "SUCCESS", "response": "ok", "usage": {"input_tokens": 5}},
+        indent=2,
+    )
+    t_p, cid_p, u_p = parse_agy_cli_output("Warn\n" + pretty)
+    assert t_p == "ok" and cid_p == "c1" and u_p.input_tokens == 5
+    t_s, cid_s, _ = parse_agy_cli_output('{"result": "hello", "conversation_id": "c2"}')
+    assert t_s == "hello" and cid_s == "c2"
+
+    # 3. Async checks: real Conversation.cancel, single deadline, CLI child kill on cancel,
+    #    CLI error/empty/oversized prompt, Fallback lock/timeout/teardown, prover audit timeout & sorry unlink
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1", fingerprint="fp_h")
+
+    async def _run_async():
+        # 3a. Real Conversation.cancel() called even when response._is_done became True
+        class FakeSlowConn(conn_lib.Connection):
+            def __init__(self):
+                self.cancel_called = False
+                self._idle = True
+                self._usage = types.UsageMetadata()
+            @property
+            def is_idle(self): return self._idle
+            @property
+            def conversation_id(self): return "c1"
+            @property
+            def cumulative_usage(self): return self._usage
+            @property
+            def trajectory_usages(self): return {}
+            @property
+            def _last_turn_stop_reason(self): return types.StopReason.UNSPECIFIED
+            async def send(self, prompt, **kw): self._idle = False
+            async def send_trigger_notification(self, c): pass
+            async def receive_steps(self):
+                await asyncio.sleep(10.0)
+                yield types.Step()
+            async def cancel(self):
+                self.cancel_called = True
+                self._idle = True
+            async def wait_for_idle(self):
+                while not self._idle:
+                    await asyncio.sleep(0.01)
+            async def disconnect(self): pass
+
+        class RealConvAgent:
+            def __init__(self, conv): self.conversation = conv
+            async def chat(self, prompt): return await self.conversation.chat(prompt)
+
+        conn = FakeSlowConn()
+        conv = Conversation(conn)
+        ag = RealConvAgent(conv)
+        sess = _AGYSession(
+            config=AGYConfig(edge_timeout_s=0.05),
+            lean_dir=REPO_ROOT / "lean",
+            planner_agent=ag,
+            agent_factory=lambda c: ag,
+            check_tool=make_check_lean_candidate_tool(REPO_ROOT / "lean"),
+        )
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            await sess._chat(ag, "turn 1", timeout_s=0.05)
+        assert conn.cancel_called is True and conn.is_idle is True
+
+        # 3b. Single shared timeout deadline across chat() + text()
+        class TwoSlowResp:
+            usage_metadata = None
+            stop_reason = None
+            async def text(self):
+                await asyncio.sleep(0.15)
+                return "ok"
+        class TwoSlowAgent:
+            async def chat(self, p):
+                await asyncio.sleep(0.15)
+                return TwoSlowResp()
+        t0 = time.perf_counter()
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+            await sess._chat(TwoSlowAgent(), "hi", timeout_s=0.2)
+        assert time.perf_counter() - t0 < 0.28
+
+        # 3c. CLI subprocess killed on outer CancelledError + error JSON raises + oversized prompt uses temp file
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            pid_file = td_p / "child.pid"
+            fake_agy = td_p / "fake_agy"
+            fake_agy.write_text(f"#!/usr/bin/env bash\necho $$ > {pid_file}\nsleep 30\n")
+            fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+            ld = td_p / "lean"
+            ld.mkdir()
+            b_cli = AntigravityCLIBackend(AGYCLIConfig(agy_bin=str(fake_agy), edge_timeout_s=0.25))
+            async with b_cli.open_session(task, ld) as s:
+                r, _ = await prove_edges_parallel(task, {"DUV": duv, "IR1": ir1}, [edge], s, ld, {}, timeout_s=0.25)
+                assert r[0].status == "timeout"
+            await asyncio.sleep(0.05)
+            pid = int(pid_file.read_text().strip())
+            try:
+                os.kill(pid, 0)
+                os.kill(pid, signal.SIGKILL)
+                pytest.fail("CLI subprocess leaked after timeout cancellation")
+            except ProcessLookupError:
+                pass
+
+            # Error JSON raises
+            async def err_runner(cmd, cwd, timeout_s):
+                return 0, json.dumps({"status": "ERROR", "error": "quota", "response": ""}), ""
+            b_err = AntigravityCLIBackend(AGYCLIConfig(), runner=err_runner)
+            async with b_err.open_session(task, ld) as s:
+                with pytest.raises(RuntimeError, match="quota"):
+                    await s.propose_ir_chain(task, duv, ref)
+
+            # Oversized prompt does not exceed argv limit and cleans up temp file
+            seen_big_cmd = []
+            async def big_runner(cmd, cwd, timeout_s):
+                seen_big_cmd.append(cmd)
+                return 0, json.dumps({"conversation_id": "c1", "response": "```lean\ndef eval := 1\n```"}), ""
+            big_duv = IRNode("DUV", "duv", "D", "D", "eval", "x" * 70_000)
+            b_big = AntigravityCLIBackend(AGYCLIConfig(), runner=big_runner)
+            async with b_big.open_session(task, ld) as s:
+                await s.propose_ir_chain(task, big_duv, ref)
+            assert len(seen_big_cmd[0][-1]) < 1000
+            assert not list(td_p.glob(".theoremv_cli_prompt_*.md"))
+
+        # 3d. FallbackAgentBackend: lock prevents duplicate open, TimeoutError not swallowed, primary exits on fb exit err
+        opened, closed = [], []
+        class FailP:
+            async def __aenter__(self): raise RuntimeError("no key")
+            async def __aexit__(self, *a): pass
+        class TrackFB:
+            def __init__(self): self.i = 0
+            def open_session(self, t, l):
+                idx = self.i
+                self.i += 1
+                class CM:
+                    async def __aenter__(self):
+                        opened.append(idx)
+                        await asyncio.sleep(0.03)
+                        class S:
+                            async def prove_edge(self, *a): return "ok\n", TokenUsage()
+                        return S()
+                    async def __aexit__(self, *a): closed.append(idx)
+                return CM()
+        fb = FallbackAgentBackend(type("P", (), {"open_session": lambda self, t, l: FailP()})(), TrackFB())
+        async with fb.open_session(task, REPO_ROOT / "lean") as s:
+            await asyncio.gather(s.prove_edge(task, duv, ir1, edge), s.prove_edge(task, ir1, ref, edge))
+        assert opened == [0] and closed == [0]
+
+        p_exited = [False]
+        class TimeoutP:
+            async def __aenter__(self):
+                class S:
+                    async def prove_edge(self, *a): raise TimeoutError("edge timeout")
+                return S()
+            async def __aexit__(self, *a): p_exited[0] = True
+        fb2 = FallbackAgentBackend(type("P", (), {"open_session": lambda self, t, l: TimeoutP()})(), TrackFB())
+        async with fb2.open_session(task, REPO_ROOT / "lean") as s:
+            with pytest.raises(TimeoutError):
+                await s.prove_edge(task, duv, ir1, edge)
+            assert s.using_fallback is False
+        assert p_exited[0] is True
+
+        # 3e. subagent_prover: audit timeout returns timeout + sorry file is unlinked
+        class SimpleS:
+            def __init__(self, code): self.code = code
+            async def prove_edge(self, *a): return self.code, TokenUsage()
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "lean"
+            ld.mkdir()
+            def run_to(cmd, cwd, timeout_s):
+                if cmd[1] == "build":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
+            with patch("agent.subagent_prover._run_subprocess", side_effect=run_to):
+                r_to, _ = await prove_edges_parallel(
+                    task, {"DUV": duv, "IR1": ir1}, [edge], SimpleS("theorem t : True := trivial\n"), ld, {}, timeout_s=1.0
+                )
+                assert r_to[0].status == "timeout"
+
+            r_sorry, _ = await prove_edges_parallel(
+                task, {"DUV": duv, "IR1": ir1}, [edge], SimpleS("theorem bad : True := by sorry\n"), ld, {}, timeout_s=1.0
+            )
+            assert r_sorry[0].status == "error"
+            assert not ld.joinpath(*edge.lean_module.split(".")).with_suffix(".lean").exists()
+
+    asyncio.run(_run_async())
+
+    # 4. verify_phase2 --backend agy-sdk rejects GOOGLE_GENAI_USE_VERTEXAI=false
+    with patch.dict(os.environ, {"GOOGLE_GENAI_USE_VERTEXAI": "false"}, clear=False):
+        os.environ.pop("GEMINI_API_KEY", None)
+        os.environ.pop("GOOGLE_GENAI_USE_ENTERPRISE", None)
+        with patch.object(sys, "argv", ["verify_phase2.py", "--backend", "agy-sdk", "--cycles", "1"]):
+            with pytest.raises(SystemExit) as exc_info:
+                verify_phase2.main()
+            assert exc_info.value.code == 2
 
 
 def test_render_markdown_labels_scripted_vs_live_backend():

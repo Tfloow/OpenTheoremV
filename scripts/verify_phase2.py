@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
@@ -654,33 +655,78 @@ def main() -> int:
         default=MIN_SOUNDNESS_CYCLES,
         help=f"Post-reset cycles for translator soundness gate (default: {MIN_SOUNDNESS_CYCLES}).",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-agent / per-edge timeout in seconds (default: 300s for live AGY backends, 120s for scripted).",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Path to write timestamped real-time logs (default: benchmarks/phase2/run.log for live AGY runs).",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress live INFO progress logs on stdout (still written to --log-file if set).",
+    )
     args = parser.parse_args()
 
+    is_live = args.backend in ("agy", "agy-sdk", "agy-cli")
+    timeout_s = args.timeout if args.timeout is not None else (300.0 if is_live else 120.0)
+    log_file_path = Path(args.log_file) if args.log_file else (BENCH_DIR / "run.log" if is_live else None)
+
+    handlers: List[logging.Handler] = []
+    fmt = logging.Formatter("[%(asctime)s] [%(name)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")
+    if not args.quiet:
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        handlers.append(sh)
+    if log_file_path is not None:
+        log_file_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(log_file_path, mode="w", encoding="utf-8")
+        fh.setFormatter(fmt)
+        handlers.append(fh)
+    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True)
+    if log_file_path is not None:
+        print(f"Live logs streaming to stdout and {log_file_path}", flush=True)
+
     t_all = time.perf_counter()
-    if args.backend in ("agy", "agy-sdk", "agy-cli"):
+    if is_live:
         agy_cfg = AGYConfig(
             planner_model=args.planner_model,
             prover_model=args.prover_model,
             vertex=True if args.vertex else None,
             project=args.project,
             location=args.location,
+            edge_timeout_s=timeout_s,
         )
         cli_cfg = AGYCLIConfig(
             planner_model=args.planner_model,
             prover_model=args.prover_model,
             effort=args.cli_effort,
             agy_bin=args.agy_bin,
+            edge_timeout_s=timeout_s,
         )
         if args.backend == "agy-sdk":
-            has_sdk_auth = bool(
-                args.vertex
-                or os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")
-                or os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE")
+            use_vertex = bool(
+                args.vertex or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
+            )
+            use_enterprise = os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
+            has_api_key = bool(os.environ.get("GEMINI_API_KEY"))
+            has_vertex_coords = bool(
+                (args.project or os.environ.get("GOOGLE_CLOUD_PROJECT"))
+                and (args.location or os.environ.get("GOOGLE_CLOUD_LOCATION"))
+            )
+            has_sdk_auth = (
+                (use_vertex and (has_vertex_coords or has_api_key))
+                or use_enterprise
+                or (not use_vertex and has_api_key)
             )
             if not has_sdk_auth:
                 parser.error(
-                    "--backend agy-sdk requires GEMINI_API_KEY or --vertex "
+                    "--backend agy-sdk requires GEMINI_API_KEY or --vertex with --project/--location "
                     "(or use --backend agy / --backend agy-cli with `agy login`)."
                 )
             backend: AgentBackend = AntigravitySDKBackend(agy_cfg)
@@ -693,7 +739,7 @@ def main() -> int:
             )
     else:
         backend = build_scripted_backend()
-    orchestrator = TheoremVOrchestrator(backend, LEAN_DIR, max_workers=4)
+    orchestrator = TheoremVOrchestrator(backend, LEAN_DIR, max_workers=4, edge_timeout_s=timeout_s)
     tasks = build_phase2_tasks(soundness_cycles=args.cycles)
 
     task_reports: List[dict] = []

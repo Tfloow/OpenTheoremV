@@ -23,8 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 import tempfile
+import time
+
+logger = logging.getLogger("theoremv.agy_sdk")
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,7 +187,7 @@ def make_check_lean_candidate_tool(
             combined = f"{proc.stdout}\n{proc.stderr}"
             audited, disallowed = parse_axiom_audit(combined)
             thm_count = count_theorems(lean_code)
-            ok = proc.returncode == 0 and not disallowed and (thm_count == 0 or len(audited) >= thm_count)
+            ok = proc.returncode == 0 and not disallowed and (thm_count == 0 or len(audited) >= 1)
             return json.dumps({
                 "ok": ok,
                 "returncode": proc.returncode,
@@ -259,8 +263,11 @@ class _AGYSession:
         timeout_s: Optional[float] = None,
         *,
         allow_empty: bool = False,
+        label: str = "chat",
     ) -> Tuple[str, TokenUsage]:
         response: Any = None
+        t0 = time.perf_counter()
+        logger.info("[%s] SDK chat start (timeout=%ss)", label, timeout_s)
 
         async def _cancel_inflight() -> None:
             if response is not None and hasattr(response, "cancel"):
@@ -268,28 +275,44 @@ class _AGYSession:
                     await asyncio.wait_for(response.cancel(), timeout=5.0)
                 except Exception:  # noqa: BLE001
                     pass
+            # In google-antigravity, cancelling response.text() sets response._is_done=True
+            # before response.cancel() runs, making response.cancel() a no-op; cancel the
+            # underlying Conversation directly if the connection is still busy.
+            conv = getattr(agent, "conversation", None)
+            if conv is not None and hasattr(conv, "cancel") and not getattr(conv, "is_idle", True):
+                try:
+                    await asyncio.wait_for(conv.cancel(), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    pass
 
         try:
-            if timeout_s is not None:
-                response = await asyncio.wait_for(agent.chat(prompt), timeout=timeout_s)
-                text = await asyncio.wait_for(response.text(), timeout=timeout_s)
-            else:
+            async with asyncio.timeout(timeout_s):
                 response = await agent.chat(prompt)
                 text = await response.text()
         except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+            logger.warning("[%s] SDK chat timed out/cancelled after %.1fs", label, time.perf_counter() - t0)
             await _cancel_inflight()
             raise
 
         usage = usage_from_metadata(getattr(response, "usage_metadata", None))
+        logger.info(
+            "[%s] SDK chat done in %.1fs (tokens=%din/%sout/%sthink/%scache)",
+            label,
+            time.perf_counter() - t0,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.thought_tokens,
+            usage.cached_tokens,
+        )
         stop_reason = getattr(response, "stop_reason", None)
         abnormal_stop = stop_reason is not None and stop_reason != StopReason.UNSPECIFIED
+        if abnormal_stop:
+            raise RuntimeError(
+                f"Antigravity agent stopped with {stop_reason.value}."
+            )
         if not text.strip():
             if allow_empty:
                 return "", usage
-            if abnormal_stop:
-                raise RuntimeError(
-                    f"Antigravity agent stopped with {stop_reason.value} and returned no text."
-                )
             raise RuntimeError("Antigravity agent returned an empty response.")
         return text, usage
 

@@ -14,6 +14,7 @@ Divergence from `paper.pdf` (tracked in `AGENTS.md`):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -54,22 +55,26 @@ def extract_code_block(text: str, lang: str = "lean") -> str:
     Using the last matching block ensures multi-step agent turns (which may draft
     broken code, run `check_lean_candidate`, and then emit a fixed block) return
     the final verified code instead of an earlier draft. Returns `""` when `text`
-    is empty/whitespace so callers can detect empty responses explicitly.
+    (or the extracted fenced block) is empty/whitespace so callers can detect
+    empty responses explicitly.
     """
     if not text or not text.strip():
         return ""
     if lang:
-        matches = re.findall(rf"```{re.escape(lang)}[ \t]*\r?\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+        lang_pat = f"(?:{re.escape(lang)}|lean4)" if lang.lower() == "lean" else re.escape(lang)
+        matches = re.findall(rf"```{lang_pat}[ \t]*\r?\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
         if matches:
-            return matches[-1].strip() + "\n"
+            body = matches[-1].strip()
+            return body + "\n" if body else ""
     matches = re.findall(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)```", text, re.DOTALL)
     if matches:
-        return matches[-1].strip() + "\n"
-    if "```" in text:
-        parts = text.split("```")
-        if len(parts) >= 3:
-            return parts[-2].strip() + "\n"
-        return parts[1].strip() + "\n"
+        body = matches[-1].strip()
+        return body + "\n" if body else ""
+    # Unclosed line-leading fence: strip the language info string and return body.
+    unclosed = re.findall(r"^```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*)$", text, re.MULTILINE | re.DOTALL)
+    if unclosed:
+        body = unclosed[-1].strip()
+        return body + "\n" if body else ""
     return text.strip() + "\n"
 
 
@@ -312,19 +317,23 @@ class _FallbackSession:
         self._fallback_backend = fallback_backend
         self._fallback_cm: Optional[AbstractAsyncContextManager[AgentSession]] = None
         self._fallback_session: Optional[AgentSession] = None
+        self._fallback_lock = asyncio.Lock()
         self.using_fallback: bool = primary_session is None
         self.fallback_reason: Optional[str] = fallback_reason
 
     async def _get_fallback(self) -> AgentSession:
-        if self._fallback_session is None:
-            self._fallback_cm = self._fallback_backend.open_session(self._task, self._lean_dir)
-            self._fallback_session = await self._fallback_cm.__aenter__()
-        return self._fallback_session
+        async with self._fallback_lock:
+            if self._fallback_session is None:
+                self._fallback_cm = self._fallback_backend.open_session(self._task, self._lean_dir)
+                self._fallback_session = await self._fallback_cm.__aenter__()
+            return self._fallback_session
 
     async def _call(self, method: str, *args):
         if not self.using_fallback and self._primary is not None:
             try:
                 return await getattr(self._primary, method)(*args)
+            except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+                raise
             except Exception as exc:  # noqa: BLE001
                 self.using_fallback = True
                 self.fallback_reason = f"{type(exc).__name__}: {exc}"
@@ -404,9 +413,11 @@ class FallbackAgentBackend:
         try:
             yield session
         finally:
-            await session.close_fallback()
-            if primary_cm is not None:
-                await primary_cm.__aexit__(None, None, None)
+            try:
+                await session.close_fallback()
+            finally:
+                if primary_cm is not None:
+                    await primary_cm.__aexit__(None, None, None)
 
 
 class _ScriptedSession:

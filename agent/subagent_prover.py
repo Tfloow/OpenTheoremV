@@ -11,6 +11,7 @@ Single owner of:
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import subprocess
 import time
@@ -25,6 +26,8 @@ from verification.proof_audit import (
     parse_axiom_audit,
     scan_forbidden_tokens,
 )
+
+logger = logging.getLogger("theoremv.prover")
 
 # Matches bv_decide counterexample lines like `a = 0xff#8` or `in_a := 255#8`
 _CEX_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(0x[0-9a-fA-F]+|\d+)(?:#\d+)?\s*$")
@@ -101,6 +104,7 @@ async def _prove_single_edge(
     if edge.fingerprint and edge.fingerprint in proof_cache:
         cached = proof_cache[edge.fingerprint]
         if cached.status == "proved":
+            logger.info("[edge %s] cache hit (reusing %s)", edge.edge_key, cached.lean_module)
             cached_path = module_to_lean_path(lean_dir, cached.lean_module)
             if not cached_path.exists() and cached.proof_code:
                 cached_path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,12 +126,14 @@ async def _prove_single_edge(
 
     async with sem:
         t0 = time.perf_counter()
+        logger.info("[edge %s] dispatching prover (%s ≡ %s)", edge.edge_key, lhs.lean_module, rhs.lean_module)
         try:
             proof_code, usage = await asyncio.wait_for(
                 session.prove_edge(task, lhs, rhs, edge),
                 timeout=timeout_s,
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:
+            logger.warning("[edge %s] prover timed out after %.1fs", edge.edge_key, time.perf_counter() - t0)
             return (
                 EdgeProofResult(
                     edge_key=edge.edge_key,
@@ -152,16 +158,17 @@ async def _prove_single_edge(
                 TokenUsage(),
             )
 
+        # Static forbidden-token check before writing into canonical lean/
         proof_path = module_to_lean_path(lean_dir, edge.lean_module)
         proof_path.parent.mkdir(parents=True, exist_ok=True)
         proof_path.write_text(proof_code, encoding="utf-8")
 
-        # Static forbidden-token check before invoking Lean (strict path prefix match)
         repo_root = lean_dir.parent
         proof_rel = proof_path.relative_to(repo_root) if proof_path.is_relative_to(repo_root) else proof_path
         forbidden = scan_forbidden_tokens(proof_path.parent, repo_root=repo_root)
         file_forbidden = [h for h in forbidden if h.startswith(f"{proof_rel}:")]
         if file_forbidden:
+            proof_path.unlink(missing_ok=True)
             return (
                 EdgeProofResult(
                     edge_key=edge.edge_key,
@@ -235,13 +242,37 @@ async def _prove_single_edge(
                 usage,
             )
 
-        audit_res = await asyncio.to_thread(
-            _run_subprocess, ["lake", "env", "lean", rel_path], lean_dir, timeout_s
-        )
+        try:
+            audit_res = await asyncio.to_thread(
+                _run_subprocess, ["lake", "env", "lean", rel_path], lean_dir, timeout_s
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                EdgeProofResult(
+                    edge_key=edge.edge_key,
+                    status="timeout",
+                    proof_code=proof_code,
+                    theorem_name=edge.theorem_name,
+                    lean_module=edge.lean_module,
+                    build_s=build_s,
+                    elapsed_s=round(time.perf_counter() - t0, 3),
+                    tokens_used=usage.total,
+                    error_message=f"Lean axiom audit timed out after {timeout_s}s",
+                ),
+                usage,
+            )
         combined_audit = f"{audit_res.stdout}\n{audit_res.stderr}"
         audited, disallowed = parse_axiom_audit(combined_audit)
-        thm_count = count_theorems(proof_code)
-        if audit_res.returncode != 0 or disallowed or thm_count == 0 or len(audited) < thm_count:
+        full_thm = f"{edge.lean_module}.{edge.theorem_name}"
+        target_audited = full_thm in audited or edge.theorem_name in audited
+        if audit_res.returncode != 0 or disallowed or not target_audited:
+            logger.warning(
+                "[edge %s] axiom audit failed: target=%s audited=%s disallowed=%s",
+                edge.edge_key,
+                full_thm,
+                sorted(audited.keys()),
+                disallowed,
+            )
             return (
                 EdgeProofResult(
                     edge_key=edge.edge_key,
@@ -254,12 +285,20 @@ async def _prove_single_edge(
                     tokens_used=usage.total,
                     error_message=(
                         f"Axiom audit failed for {edge.lean_module}: "
-                        f"audited={len(audited)}/{thm_count}, disallowed={disallowed}"
+                        f"target={full_thm}, audited={sorted(audited.keys())}, disallowed={disallowed}"
                     ),
                 ),
                 usage,
             )
 
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        logger.info(
+            "[edge %s] PROVED in %.1fs (lake_build=%.1fs, tokens=%d)",
+            edge.edge_key,
+            elapsed_s,
+            build_s,
+            usage.total,
+        )
         result = EdgeProofResult(
             edge_key=edge.edge_key,
             status="proved",
@@ -267,7 +306,7 @@ async def _prove_single_edge(
             theorem_name=edge.theorem_name,
             lean_module=edge.lean_module,
             build_s=build_s,
-            elapsed_s=round(time.perf_counter() - t0, 3),
+            elapsed_s=elapsed_s,
             tokens_used=usage.total,
             reused=False,
         )
