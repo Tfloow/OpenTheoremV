@@ -12,7 +12,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from verification.diff_validator import validate_rtl_against_lean  # noqa: E402
+from verification.diff_validator import MIN_SOUNDNESS_CYCLES, validate_rtl_against_lean  # noqa: E402
 from verification.proof_audit import audit_all_proofs  # noqa: E402
 
 
@@ -82,25 +82,25 @@ def main() -> int:
             "rtl_files": [REPO_ROOT / "benchmarks/phase1/alu32.v"],
             "top": "alu32",
             "reset_port": None,
-            "num_cycles": 10_000,
+            "num_cycles": MIN_SOUNDNESS_CYCLES,
         },
         {
             "rtl_files": [REPO_ROOT / "benchmarks/phase1/acc_fsm.sv"],
             "top": "acc_fsm",
             "reset_port": "rst",
-            "num_cycles": 10_000,
+            "num_cycles": MIN_SOUNDNESS_CYCLES,
         },
         {
             "rtl_files": [REPO_ROOT / "benchmarks/phase1/false_loop_hier.v"],
             "top": "false_loop_hier",
             "reset_port": "rst",
-            "num_cycles": 10_000,
+            "num_cycles": MIN_SOUNDNESS_CYCLES,
         },
         {
             "rtl_files": [REPO_ROOT / "benchmarks/phase1/mac_vhdl.vhd"],
             "top": "mac_vhdl",
             "reset_port": "rst",
-            "num_cycles": 10_000,
+            "num_cycles": MIN_SOUNDNESS_CYCLES,
         },
     ]
 
@@ -116,7 +116,7 @@ def main() -> int:
             reset_port=item["reset_port"],
         )
         results.append(asdict(r))
-        passed_circuit = r.mismatches == 0 and r.num_cycles >= 10_000
+        passed_circuit = r.passed_soundness_gate
         status = "PASS" if passed_circuit else "FAIL"
         if not passed_circuit:
             all_ok = False

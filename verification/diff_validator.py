@@ -22,11 +22,13 @@ from cocotb_tools.runner import get_runner
 from compiler.dep_analysis import analyze_design
 from compiler.ir import Design
 from compiler.lean_emitter import compile_rtl_to_lean, sanitize_ident, sanitize_mod_name
+from verification.proof_audit import lean_env
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LEAN_DIR = REPO_ROOT / "lean"
 GEN_DIR = LEAN_DIR / "TheoremV" / "Generated"
+MIN_SOUNDNESS_CYCLES = 10_000
 
 
 @dataclass
@@ -45,6 +47,11 @@ class ValidationResult:
     lean_exec_s: float
     sim_exec_s: float
     lean_file: str
+
+    @property
+    def passed_soundness_gate(self) -> bool:
+        """Enforce AGENTS.md Contract #3: 0 mismatches over >= MIN_SOUNDNESS_CYCLES post-reset cycles."""
+        return self.mismatches == 0 and self.num_cycles >= MIN_SOUNDNESS_CYCLES
 
 
 def _corner_values(width: int) -> List[int]:
@@ -151,10 +158,7 @@ def _emit_lean_runner(
 
 
 def _lean_env() -> dict:
-    env = os.environ.copy()
-    elan_bin = str(Path.home() / ".elan" / "bin")
-    env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
-    return env
+    return lean_env()
 
 
 def validate_rtl_against_lean(
