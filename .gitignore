@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Lean / Lake
+lean/.lake/
+*.olean
+*.ilean
+
+# Simulation / EDA build artifacts
+sim_build*/
+obj_dir/
+*.vcd
+*.fst
+*.ghw
+work-obj08.cf
+results.xml
