@@ -5,6 +5,7 @@ description = "Open-source clean-room reproduction of QiMeng-TheoremV: Agentic T
 requires-python = ">=3.11"
 dependencies = [
     "cocotb>=2.1.0",
+    "google-antigravity>=0.1.24",
     "pytest>=8.0",
 ]
 

@@ -173,10 +173,12 @@ class RunMetrics:
     reused_edge_proofs: int = 0
     llm_input_tokens: int = 0
     llm_output_tokens: int = 0
+    llm_thought_tokens: int = 0
+    llm_cached_tokens: int = 0
 
     @property
     def llm_total_tokens(self) -> int:
-        return self.llm_input_tokens + self.llm_output_tokens
+        return self.llm_input_tokens + self.llm_output_tokens + self.llm_thought_tokens
 
 
 @dataclass

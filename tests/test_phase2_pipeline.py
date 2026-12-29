@@ -130,11 +130,124 @@ endmodule
     assert fail_res.status == "FAIL", fail_res.detail
 
 
-def test_gemini_extract_code_block_strips_language_tag():
-    from agent.llm_backend import GeminiAGYBackend
+def test_extract_code_block_strips_language_tag():
+    from agent.llm_backend import extract_code_block
 
     raw = "Here is the fix:\n```verilog\nmodule m();\nendmodule\n```\n"
-    assert GeminiAGYBackend._extract_code_block(raw, "") == "module m();\nendmodule\n"
+    assert extract_code_block(raw, "") == "module m();\nendmodule\n"
+
+
+def test_agy_config_and_local_agent_config_defaults():
+    from google.antigravity import BuiltinTools
+    from agent.agy_backend import (
+        AGYConfig,
+        DEFAULT_PLANNER_MODEL,
+        DEFAULT_PROVER_MODEL,
+        build_local_agent_config,
+    )
+
+    cfg = AGYConfig()
+    assert cfg.planner_model == "gemini-4-neon" == DEFAULT_PLANNER_MODEL
+    assert cfg.prover_model == "gemini-helium" == DEFAULT_PROVER_MODEL
+
+    local_cfg = build_local_agent_config(
+        agy_config=cfg,
+        model=cfg.planner_model,
+        system_instructions="test",
+        lean_dir=REPO_ROOT / "lean",
+        max_model_calls=12,
+    )
+    assert local_cfg.model == "gemini-4-neon"
+    assert local_cfg.budget_config is not None
+    assert local_cfg.budget_config.max_model_calls == 12
+    assert local_cfg.capabilities.enable_subagents is False
+    enabled = set(local_cfg.capabilities.enabled_tools or [])
+    assert BuiltinTools.VIEW_FILE in enabled
+    assert BuiltinTools.EDIT_FILE not in enabled
+    assert BuiltinTools.CREATE_FILE not in enabled
+    assert BuiltinTools.RUN_COMMAND not in enabled
+
+
+def test_agy_backend_persistent_planner_and_isolated_prover_sessions():
+    import asyncio
+    from google.antigravity import LocalAgentConfig, UsageMetadata
+    from agent.agy_backend import AGYConfig, AntigravitySDKBackend
+
+    created_configs: list[LocalAgentConfig] = []
+    chat_counts: dict[int, int] = {}
+
+    class FakeResponse:
+        def __init__(self, body: str, usage: UsageMetadata) -> None:
+            self._body = body
+            self.usage_metadata = usage
+
+        async def text(self) -> str:
+            return self._body
+
+    class FakeAgent:
+        def __init__(self, cfg: LocalAgentConfig) -> None:
+            self.idx = len(created_configs)
+            created_configs.append(cfg)
+            chat_counts[self.idx] = 0
+
+        async def __aenter__(self) -> "FakeAgent":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def chat(self, prompt: str) -> FakeResponse:
+            chat_counts[self.idx] += 1
+            return FakeResponse(
+                "```lean\ntheorem t : True := trivial\n```",
+                UsageMetadata(
+                    prompt_token_count=100,
+                    candidates_token_count=40,
+                    thoughts_token_count=25,
+                    cached_content_token_count=10,
+                ),
+            )
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    backend = AntigravitySDKBackend(AGYConfig(), agent_factory=FakeAgent)
+
+    async def _exercise():
+        async with backend.open_session(task, REPO_ROOT / "lean") as session:
+            irs, u1 = await session.propose_ir_chain(task, duv, ref)
+            chain = [duv, *irs, ref]
+            edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+            _, u2 = await session.revise_ir(task, chain, edge, "mismatch")
+            code, u3 = await session.prove_edge(task, duv, irs[0], edge)
+            return u1, u2, u3, code
+
+    u1, u2, u3, code = asyncio.run(_exercise())
+    assert len(created_configs) == 2
+    assert created_configs[0].model == "gemini-4-neon"
+    assert created_configs[1].model == "gemini-helium"
+    # Planner session (idx 0) was reused across propose + revise; prover (idx 1) was isolated
+    assert chat_counts[0] == 2
+    assert chat_counts[1] == 1
+    assert u1.input_tokens == 100 and u1.output_tokens == 40 and u1.thought_tokens == 25 and u1.cached_tokens == 10
+    assert u1.total == 165
+    assert u2.total == 165 and u3.total == 165
+    assert code == "theorem t : True := trivial\n"
+
+
+def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
+    import json
+    from agent.agy_backend import make_check_lean_candidate_tool
+
+    tool = make_check_lean_candidate_tool(REPO_ROOT / "lean", timeout_s=30.0)
+    bad = json.loads(tool("theorem bad : True := by sorry\n"))
+    assert bad["ok"] is False
+    assert bad["forbidden_hits"]
+
+    good = json.loads(tool("theorem ok : True := trivial\n#print axioms ok\n"))
+    assert good["ok"] is True
+    assert good["audited_theorems"] == {"ok": []}
+    assert good["disallowed_axioms"] == {}
 
 
 def test_extract_counterexample_ignores_trailing_text_and_misclassification():

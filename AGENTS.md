@@ -18,7 +18,7 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 | :--- | :--- | :--- | :--- |
 | VHDL support | Verilog and SystemVerilog via Yosys ([p. 5](https://www.alphaxiv.org/pdf/2611.36857?page=5)) | Adds VHDL-2008 via `ghdl --synth --out=verilog` into Yosys (`compiler/frontend.py`) | User requirement for VHDL RTL. |
 | Testbench and golden references | Native Verilog simulation, C/C++ (SoftFloat, NVDLA), Sail ISA ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Adds Python and cocotb with Verilator or GHDL, plus Python-AST-to-Lean REF translation and cocotb bug replay (`verification/diff_validator.py`, `verification/ref_translator.py`, `verification/bug_replay.py`) | User requirement. C/C++ and Sail paths planned for Phases 3 to 4. |
-| LLM and agent runtime | Claude Code `v2.1.319`, `DeepSeek-V4.1-Flash-1017`, commercial LLMs for RIDECORE ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | Targets Gemini via Antigravity (AGY) plus deterministic scripted backend for CI (`agent/llm_backend.py`) | Terms of service compliance for Phase 2+. |
+| LLM and agent runtime | Claude Code `v2.1.319`, `DeepSeek-V4.1-Flash-1017`, commercial LLMs for RIDECORE ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | Uses the Google Antigravity Python SDK (`google-antigravity`) with `gemini-4-neon` planner and `gemini-helium` parallel edge provers (`agent/agy_backend.py`), plus deterministic `ScriptedBackend` for CI (`agent/llm_backend.py`) | Terms of service compliance for Phase 2+. |
 | Mathlib dependency | Lean `v4.29.0` with Mathlib ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Lean `v4.29.0` core (`BitVec`, `bv_decide`) in Phases 0 to 2; Mathlib deferred to Phase 3 | Keeps builds fast until FPU and algebraic proofs. |
 | Commercial HEC baseline | X-EPIC GalaxFV HEC ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | SymbiYosys (`sby`) and Z3 (`verification/sby_baseline.py`) | Zero proprietary EDA tools. |
 | Per-output function shape | `add.outputs { a := x_out, b := b }.y` ([p. 6, Fig. 4](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Dedicated `out_<port>` functions alongside `outputs` (`compiler/lean_emitter.py`) | Avoids evaluating sibling output cones while matching Fig. 4(c) zeroed-unused-input semantics. |
@@ -31,7 +31,7 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 2. **Proof trust base.** Enforced by `verification/proof_audit.py` and `tests/test_proof_audit.py`.
 3. **Translator soundness gate.** Every compiled Lean 4 RTL model must pass bit-exact cocotb differential validation over at least 10,000 cycles with 0 mismatches before proof search begins.
 4. **Confirmed bug standard.** Reproduce any reported RTL defect on the original unmodified RTL using cocotb against the native reference model.
-5. **Sequential commits and sync.** Commit changes sequentially in atomic commits and push to `github` after each milestone or change set.
+5. **Sequential commits.** Commit changes sequentially in atomic commits after each milestone or change set.
 
 ## Rules and enforcement
 

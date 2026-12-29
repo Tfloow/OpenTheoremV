@@ -30,7 +30,13 @@ from typing import Dict, List, Optional, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from agent.llm_backend import AgentBackend, GeminiAGYBackend, ScriptedBackend  # noqa: E402
+from agent.agy_backend import (  # noqa: E402
+    AGYConfig,
+    AntigravitySDKBackend,
+    DEFAULT_PLANNER_MODEL,
+    DEFAULT_PROVER_MODEL,
+)
+from agent.llm_backend import AgentBackend, ScriptedBackend  # noqa: E402
 from agent.models import (  # noqa: E402
     BugConfirmationResult,
     IRNode,
@@ -539,7 +545,7 @@ def _render_markdown(report: dict) -> str:
             f"{m['translator_validation_cycles']} ({m['translator_mismatches']} mis) | "
             f"{m['reused_edge_proofs']} | {m['proof_loc']} / {m['theorem_count']} | "
             f"{m['lean_build_s']} | {m['active_wall_clock_s']} | "
-            f"{m['llm_input_tokens'] + m['llm_output_tokens']} |"
+            f"{m['llm_input_tokens'] + m['llm_output_tokens'] + m.get('llm_thought_tokens', 0)} |"
         )
 
     lines.extend([
@@ -590,10 +596,27 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run TheoremV Phase 2 exit-gate verification.")
     parser.add_argument(
         "--backend",
-        choices=("scripted", "gemini"),
+        choices=("scripted", "agy"),
         default="scripted",
-        help="Agent backend to use (default: scripted for deterministic local/CI runs).",
+        help="Agent backend to use: 'scripted' (deterministic local/CI) or 'agy' (Antigravity SDK).",
     )
+    parser.add_argument(
+        "--planner-model",
+        default=DEFAULT_PLANNER_MODEL,
+        help=f"AGY planner/main-agent model (default: {DEFAULT_PLANNER_MODEL}).",
+    )
+    parser.add_argument(
+        "--prover-model",
+        default=DEFAULT_PROVER_MODEL,
+        help=f"AGY parallel edge-prover model (default: {DEFAULT_PROVER_MODEL}).",
+    )
+    parser.add_argument(
+        "--vertex",
+        action="store_true",
+        help="Use Vertex AI / Gemini Enterprise auth for the Antigravity SDK.",
+    )
+    parser.add_argument("--project", default=None, help="GCP project ID (when using --vertex).")
+    parser.add_argument("--location", default=None, help="GCP location (when using --vertex).")
     parser.add_argument(
         "--cycles",
         type=int,
@@ -603,9 +626,17 @@ def main() -> int:
     args = parser.parse_args()
 
     t_all = time.perf_counter()
-    backend: AgentBackend = (
-        GeminiAGYBackend() if args.backend == "gemini" else build_scripted_backend()
-    )
+    if args.backend == "agy":
+        agy_cfg = AGYConfig(
+            planner_model=args.planner_model,
+            prover_model=args.prover_model,
+            vertex=True if args.vertex else None,
+            project=args.project,
+            location=args.location,
+        )
+        backend: AgentBackend = AntigravitySDKBackend(agy_cfg)
+    else:
+        backend = build_scripted_backend()
     orchestrator = TheoremVOrchestrator(backend, LEAN_DIR, max_workers=4)
     tasks = build_phase2_tasks(soundness_cycles=args.cycles)
 

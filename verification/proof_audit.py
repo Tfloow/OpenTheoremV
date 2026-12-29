@@ -24,6 +24,10 @@ AXIOM_BLOCK_RE = re.compile(
     r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]",
     re.MULTILINE | re.DOTALL,
 )
+NO_AXIOMS_RE = re.compile(
+    r"^'([^']+)'\s+does not depend on any axioms\s*$",
+    re.MULTILINE,
+)
 FORBIDDEN_TOKEN_RE = re.compile(r"\b(sorry|admit|axiom)\b")
 THEOREM_DECL_RE = re.compile(
     r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?(?:@\[[^\]]*\]\s*)*(theorem|lemma)\s+",
@@ -168,6 +172,9 @@ def parse_axiom_audit(output: str) -> Tuple[Dict[str, List[str]], Dict[str, List
         bad = [a for a in axs if not is_allowed_axiom(a)]
         if bad:
             disallowed_axioms[thm] = bad
+    for m in NO_AXIOMS_RE.finditer(output):
+        thm = m.group(1).strip()
+        audited_theorems.setdefault(thm, [])
     return audited_theorems, disallowed_axioms
 
 

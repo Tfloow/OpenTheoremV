@@ -71,6 +71,7 @@ def test_pyproject_declares_core_dependencies_and_uv_lock_exists():
     deps = data.get("project", {}).get("dependencies", [])
     dep_names = {re.split(r"[<>=!~\s\[]", d, maxsplit=1)[0].lower() for d in deps}
     assert "cocotb" in dep_names, "Add `cocotb` to [project].dependencies in pyproject.toml"
+    assert "google-antigravity" in dep_names, "Add `google-antigravity` to [project].dependencies in pyproject.toml"
     assert "pytest" in dep_names, "Add `pytest` to [project].dependencies in pyproject.toml"
     assert (REPO_ROOT / "uv.lock").exists(), "Run `uv lock` so uv.lock stays checked in"
 

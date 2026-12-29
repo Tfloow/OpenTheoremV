@@ -23,8 +23,8 @@ theorem mux_xor_cancel (a b : BitVec 32) (s : BitVec 1) :
     yosysXor false false 32 (yosysMux a b s) (yosysMux a b s) = 0#32 := by
   simp [yosysXor, yosysMux, ext]
 
-#print axioms add32_comm
-#print axioms and_or_add_identity
-#print axioms mux_xor_cancel
-
 end TheoremV.SmokeTest
+
+#print axioms TheoremV.SmokeTest.add32_comm
+#print axioms TheoremV.SmokeTest.and_or_add_identity
+#print axioms TheoremV.SmokeTest.mux_xor_cancel

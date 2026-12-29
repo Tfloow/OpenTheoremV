@@ -7,6 +7,7 @@ and verification-guided RTL repair (`paper.pdf` Section III-B, Fig. 2).
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from agent.diff_filter import run_lean_diff_filter
-from agent.llm_backend import AgentBackend
+from agent.llm_backend import AgentBackend, AgentSession, TokenUsage
 from agent.models import (
     BugConfirmationResult,
     EdgeProofResult,
@@ -190,6 +191,13 @@ def _lake_build_module(lean_dir: Path, module_name: str, timeout_s: float = 120.
             f"`lake build {module_name}` failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         )
     return elapsed
+
+
+def _record_usage(metrics: RunMetrics, usage: TokenUsage) -> None:
+    metrics.llm_input_tokens += usage.input_tokens
+    metrics.llm_output_tokens += usage.output_tokens
+    metrics.llm_thought_tokens += usage.thought_tokens
+    metrics.llm_cached_tokens += usage.cached_tokens
 
 
 class TheoremVOrchestrator:
@@ -372,6 +380,18 @@ class TheoremVOrchestrator:
         enable_repair: bool = True,
         work_rtl_dir: Optional[Path] = None,
     ) -> VerificationReport:
+        """Synchronous wrapper around `verify_async` for CLI runners and tests."""
+        return asyncio.run(
+            self.verify_async(task, enable_repair=enable_repair, work_rtl_dir=work_rtl_dir)
+        )
+
+    async def verify_async(
+        self,
+        task: VerificationTask,
+        *,
+        enable_repair: bool = True,
+        work_rtl_dir: Optional[Path] = None,
+    ) -> VerificationReport:
         """Run full Stages 1-3 verification for `task` and return a structured report."""
         t_start = time.perf_counter()
         metrics = RunMetrics(proof_status="RUNNING")
@@ -403,221 +423,234 @@ class TheoremVOrchestrator:
             # Stage 1b: Compile DUV + pass >= 10,000-cycle translator soundness gate
             duv_node = self._compile_and_validate_duv(task, current_rtl_files, metrics)
 
-            # Stage 2: Propose initial Speculated IR chain
-            proposed_irs, usage = self.backend.propose_ir_chain(task, duv_node, ref_node)
-            metrics.llm_input_tokens += usage.input_tokens
-            metrics.llm_output_tokens += usage.output_tokens
-            chain: List[IRNode] = [duv_node, *proposed_irs, ref_node]
-            for ir in proposed_irs:
-                self._write_and_build_node(ir, metrics)
+            async with self.backend.open_session(task, self.lean_dir) as session:
+                # Stage 2: Propose initial Speculated IR chain
+                proposed_irs, usage = await session.propose_ir_chain(task, duv_node, ref_node)
+                _record_usage(metrics, usage)
+                chain: List[IRNode] = [duv_node, *proposed_irs, ref_node]
+                for ir in proposed_irs:
+                    self._write_and_build_node(ir, metrics)
 
-            ref_input_type = f"{task.ref_spec.lean_namespace}.Input"
-            repair_count = 0
+                ref_input_type = f"{task.ref_spec.lean_namespace}.Input"
+                repair_count = 0
 
-            for ir_iter in range(1, self.max_ir_iters + 1):
-                metrics.ir_iterations = ir_iter
-                chain[0] = duv_node
-                edges = self._build_edges(task, chain)
-                nodes_by_id = {n.node_id: n for n in chain}
+                for ir_iter in range(1, self.max_ir_iters + 1):
+                    metrics.ir_iterations = ir_iter
+                    chain[0] = duv_node
+                    edges = self._build_edges(task, chain)
+                    nodes_by_id = {n.node_id: n for n in chain}
 
-                # 2a. Fast native Lean differential filtering on every uncached edge
-                filter_failure: Optional[Tuple[ProofEdge, Dict[str, int], str]] = None
-                for edge in edges:
-                    if edge.fingerprint in proof_cache:
-                        edge.status = "proved"
+                    # 2a. Fast native Lean differential filtering on every uncached edge
+                    filter_failure: Optional[Tuple[ProofEdge, Dict[str, int], str]] = None
+                    for edge in edges:
+                        if edge.fingerprint in proof_cache:
+                            edge.status = "proved"
+                            continue
+                        metrics.filter_runs += 1
+                        fres = run_lean_diff_filter(
+                            lhs=nodes_by_id[edge.lhs_id],
+                            rhs=nodes_by_id[edge.rhs_id],
+                            input_type=ref_input_type,
+                            input_specs=task.ref_spec.inputs,
+                            output_specs=task.ref_spec.outputs,
+                            lean_dir=self.lean_dir,
+                            extra_imports=[task.ref_spec.lean_module],
+                            num_samples=self.filter_samples,
+                            timeout_s=self.edge_timeout_s,
+                        )
+                        if not fres.passed:
+                            cex = (
+                                fres.first_counterexample["inputs"]
+                                if fres.first_counterexample and "inputs" in fres.first_counterexample
+                                else {}
+                            )
+                            fb = fres.error or f"Diff filter mismatch on {edge.edge_key}: {fres.first_counterexample}"
+                            filter_failure = (edge, cex, fb)
+                            break
+                        edge.status = "filtered"
+
+                    if filter_failure is not None:
+                        bad_edge, cex_inputs, feedback = filter_failure
+                        is_real_bug = bool(cex_inputs) and self._triage_counterexample(task, duv_node, ref_node, cex_inputs)
+                        if is_real_bug:
+                            repaired, duv_node, current_rtl_files, temp_rtl_ctx, bug_conf = await self._handle_stage3_repair(
+                                session=session,
+                                task=task,
+                                cex_inputs=cex_inputs,
+                                current_rtl_files=current_rtl_files,
+                                temp_rtl_ctx=temp_rtl_ctx,
+                                work_rtl_dir=work_rtl_dir,
+                                enable_repair=enable_repair,
+                                repair_count=repair_count,
+                                edges=edges,
+                                proof_cache=proof_cache,
+                                repair_events=repair_events,
+                                metrics=metrics,
+                            )
+                            if not repaired:
+                                metrics.proof_status = "CONFIRMED_BUG" if bug_conf.confirmed else "FAIL"
+                                metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
+                                return VerificationReport(
+                                    task_id=task.task_id,
+                                    top=task.top,
+                                    passed=False,
+                                    end_to_end_theorem=None,
+                                    ir_chain=[n.node_id for n in chain],
+                                    edge_summaries=[],
+                                    repair_events=repair_events,
+                                    audit_report=None,
+                                    metrics=metrics,
+                                    error=f"Confirmed RTL bug at {cex_inputs}; repair disabled or unavailable.",
+                                )
+                            repair_count += 1
+                            continue
+
+                        # Flawed Speculated IR: revise and re-filter
+                        chain, usage = await session.revise_ir(task, chain, bad_edge, feedback)
+                        _record_usage(metrics, usage)
+                        for ir in chain[1:-1]:
+                            self._write_and_build_node(ir, metrics)
                         continue
-                    metrics.filter_runs += 1
-                    fres = run_lean_diff_filter(
-                        lhs=nodes_by_id[edge.lhs_id],
-                        rhs=nodes_by_id[edge.rhs_id],
-                        input_type=ref_input_type,
-                        input_specs=task.ref_spec.inputs,
-                        output_specs=task.ref_spec.outputs,
+
+                    # 2b. Parallel subagent proving for all adjacent edges
+                    metrics.subagent_runs += len(edges)
+                    edge_results, usage = await prove_edges_parallel(
+                        task=task,
+                        nodes_by_id=nodes_by_id,
+                        edges=edges,
+                        session=session,
                         lean_dir=self.lean_dir,
-                        extra_imports=[task.ref_spec.lean_module],
-                        num_samples=self.filter_samples,
+                        proof_cache=proof_cache,
+                        max_workers=self.max_workers,
                         timeout_s=self.edge_timeout_s,
                     )
-                    if not fres.passed:
-                        cex = (
-                            fres.first_counterexample["inputs"]
-                            if fres.first_counterexample and "inputs" in fres.first_counterexample
-                            else {}
-                        )
-                        fb = fres.error or f"Diff filter mismatch on {edge.edge_key}: {fres.first_counterexample}"
-                        filter_failure = (edge, cex, fb)
-                        break
-                    edge.status = "filtered"
+                    _record_usage(metrics, usage)
+                    for e, res in zip(edges, edge_results):
+                        e.status = res.status
+                        e.proof_code = res.proof_code
+                        e.lean_module = res.lean_module
+                        e.theorem_name = res.theorem_name
+                        e.build_s = res.build_s
+                        e.error_message = res.error_message
+                        e.counterexample = res.counterexample
+                        e.reused = res.reused
+                        metrics.lean_build_s = round(metrics.lean_build_s + res.build_s, 3)
+                        if res.reused:
+                            metrics.reused_edge_proofs += 1
 
-                if filter_failure is not None:
-                    bad_edge, cex_inputs, feedback = filter_failure
-                    is_real_bug = bool(cex_inputs) and self._triage_counterexample(task, duv_node, ref_node, cex_inputs)
-                    if is_real_bug:
-                        repaired, duv_node, current_rtl_files, temp_rtl_ctx, bug_conf = self._handle_stage3_repair(
-                            task=task,
-                            cex_inputs=cex_inputs,
-                            current_rtl_files=current_rtl_files,
-                            temp_rtl_ctx=temp_rtl_ctx,
-                            work_rtl_dir=work_rtl_dir,
-                            enable_repair=enable_repair,
-                            repair_count=repair_count,
-                            edges=edges,
-                            proof_cache=proof_cache,
+                    if all(r.status == "proved" for r in edge_results):
+                        # Stage 2c: Compose end-to-end proof by transitivity & kernel-audit
+                        comp_mod, thm_full, comp_code = emit_end_to_end_composition_lean(task, chain, edges)
+                        comp_path = module_to_lean_path(self.lean_dir, comp_mod)
+                        comp_path.parent.mkdir(parents=True, exist_ok=True)
+                        comp_path.write_text(comp_code, encoding="utf-8")
+
+                        proof_files = [
+                            *(module_to_lean_path(self.lean_dir, e.lean_module) for e in edges),
+                            comp_path,
+                        ]
+                        audit = self._audit_composed_module(comp_mod, proof_files)
+                        metrics.lean_build_s = round(metrics.lean_build_s + audit["lake_build_s"], 3)
+                        metrics.proof_loc = audit["proof_loc"]
+                        metrics.theorem_count = audit["theorem_count"]
+                        metrics.proof_status = "PROVED" if audit["passed"] else "AUDIT_FAILED"
+                        metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
+
+                        edge_summaries = [
+                            {
+                                "edge": e.edge_key,
+                                "module": e.lean_module,
+                                "theorem": e.theorem_name,
+                                "status": e.status,
+                                "build_s": e.build_s,
+                                "reused": e.reused,
+                            }
+                            for e in edges
+                        ]
+                        return VerificationReport(
+                            task_id=task.task_id,
+                            top=task.top,
+                            passed=audit["passed"],
+                            end_to_end_theorem=thm_full if audit["passed"] else None,
+                            ir_chain=[n.node_id for n in chain],
+                            edge_summaries=edge_summaries,
                             repair_events=repair_events,
+                            audit_report=audit,
                             metrics=metrics,
+                            error=None if audit["passed"] else f"Kernel audit failed: {audit}",
                         )
-                        if not repaired:
-                            metrics.proof_status = "CONFIRMED_BUG" if bug_conf.confirmed else "FAIL"
-                            metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
-                            return VerificationReport(
-                                task_id=task.task_id,
-                                top=task.top,
-                                passed=False,
-                                end_to_end_theorem=None,
-                                ir_chain=[n.node_id for n in chain],
-                                edge_summaries=[],
-                                repair_events=repair_events,
-                                audit_report=None,
-                                metrics=metrics,
-                                error=f"Confirmed RTL bug at {cex_inputs}; repair disabled or unavailable.",
-                            )
-                        repair_count += 1
+
+                    # Handle timeouts -> subdivide edge
+                    timed_out = next((e for e in edges if e.status == "timeout"), None)
+                    if timed_out is not None:
+                        chain, usage = await session.subdivide_edge(task, chain, timed_out, timed_out.error_message)
+                        _record_usage(metrics, usage)
+                        for ir in chain[1:-1]:
+                            self._write_and_build_node(ir, metrics)
                         continue
 
-                    # Flawed Speculated IR: revise and re-filter
-                    chain, usage = self.backend.revise_ir(task, chain, bad_edge, feedback)
-                    metrics.llm_input_tokens += usage.input_tokens
-                    metrics.llm_output_tokens += usage.output_tokens
-                    for ir in chain[1:-1]:
-                        self._write_and_build_node(ir, metrics)
-                    continue
+                    # Handle counterexample -> triage DUV vs REF
+                    cex_edge = next((e for e in edges if e.status == "counterexample"), None)
+                    if cex_edge is not None:
+                        cex_inputs = cex_edge.counterexample or {}
+                        is_real_bug = bool(cex_inputs) and self._triage_counterexample(task, duv_node, ref_node, cex_inputs)
+                        if is_real_bug:
+                            repaired, duv_node, current_rtl_files, temp_rtl_ctx, bug_conf = await self._handle_stage3_repair(
+                                session=session,
+                                task=task,
+                                cex_inputs=cex_inputs,
+                                current_rtl_files=current_rtl_files,
+                                temp_rtl_ctx=temp_rtl_ctx,
+                                work_rtl_dir=work_rtl_dir,
+                                enable_repair=enable_repair,
+                                repair_count=repair_count,
+                                edges=edges,
+                                proof_cache=proof_cache,
+                                repair_events=repair_events,
+                                metrics=metrics,
+                            )
+                            if not repaired:
+                                metrics.proof_status = "CONFIRMED_BUG" if bug_conf.confirmed else "FAIL"
+                                metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
+                                return VerificationReport(
+                                    task_id=task.task_id,
+                                    top=task.top,
+                                    passed=False,
+                                    end_to_end_theorem=None,
+                                    ir_chain=[n.node_id for n in chain],
+                                    edge_summaries=[],
+                                    repair_events=repair_events,
+                                    audit_report=None,
+                                    metrics=metrics,
+                                    error=f"Confirmed RTL bug at {cex_inputs}; repair disabled or unavailable.",
+                                )
+                            repair_count += 1
+                            continue
 
-                # 2b. Parallel subagent proving for all adjacent edges
-                metrics.subagent_runs += len(edges)
-                edge_results, usage = prove_edges_parallel(
-                    task=task,
-                    nodes_by_id=nodes_by_id,
-                    edges=edges,
-                    backend=self.backend,
-                    lean_dir=self.lean_dir,
-                    proof_cache=proof_cache,
-                    max_workers=self.max_workers,
-                    timeout_s=self.edge_timeout_s,
-                )
-                metrics.llm_input_tokens += usage.input_tokens
-                metrics.llm_output_tokens += usage.output_tokens
-                for e, res in zip(edges, edge_results):
-                    e.status = res.status
-                    e.proof_code = res.proof_code
-                    e.lean_module = res.lean_module
-                    e.theorem_name = res.theorem_name
-                    e.build_s = res.build_s
-                    e.error_message = res.error_message
-                    e.counterexample = res.counterexample
-                    e.reused = res.reused
-                    metrics.lean_build_s = round(metrics.lean_build_s + res.build_s, 3)
-                    if res.reused:
-                        metrics.reused_edge_proofs += 1
+                        chain, usage = await session.revise_ir(task, chain, cex_edge, cex_edge.error_message)
+                        _record_usage(metrics, usage)
+                        for ir in chain[1:-1]:
+                            self._write_and_build_node(ir, metrics)
+                        continue
 
-                if all(r.status == "proved" for r in edge_results):
-                    # Stage 2c: Compose end-to-end proof by transitivity & kernel-audit
-                    comp_mod, thm_full, comp_code = emit_end_to_end_composition_lean(task, chain, edges)
-                    comp_path = module_to_lean_path(self.lean_dir, comp_mod)
-                    comp_path.parent.mkdir(parents=True, exist_ok=True)
-                    comp_path.write_text(comp_code, encoding="utf-8")
-
-                    proof_files = [
-                        *(module_to_lean_path(self.lean_dir, e.lean_module) for e in edges),
-                        comp_path,
-                    ]
-                    audit = self._audit_composed_module(comp_mod, proof_files)
-                    metrics.lean_build_s = round(metrics.lean_build_s + audit["lake_build_s"], 3)
-                    metrics.proof_loc = audit["proof_loc"]
-                    metrics.theorem_count = audit["theorem_count"]
-                    metrics.proof_status = "PROVED" if audit["passed"] else "AUDIT_FAILED"
+                    # Unrecoverable edge error
+                    err_edge = next((e for e in edges if e.status == "error"), edges[0])
+                    metrics.proof_status = "ERROR"
                     metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
-
-                    edge_summaries = [
-                        {
-                            "edge": e.edge_key,
-                            "module": e.lean_module,
-                            "theorem": e.theorem_name,
-                            "status": e.status,
-                            "build_s": e.build_s,
-                            "reused": e.reused,
-                        }
-                        for e in edges
-                    ]
                     return VerificationReport(
                         task_id=task.task_id,
                         top=task.top,
-                        passed=audit["passed"],
-                        end_to_end_theorem=thm_full if audit["passed"] else None,
+                        passed=False,
+                        end_to_end_theorem=None,
                         ir_chain=[n.node_id for n in chain],
-                        edge_summaries=edge_summaries,
+                        edge_summaries=[],
                         repair_events=repair_events,
-                        audit_report=audit,
+                        audit_report=None,
                         metrics=metrics,
-                        error=None if audit["passed"] else f"Kernel audit failed: {audit}",
+                        error=f"Edge {err_edge.edge_key} failed: {err_edge.error_message}",
                     )
 
-                # Handle timeouts -> subdivide edge
-                timed_out = next((e for e in edges if e.status == "timeout"), None)
-                if timed_out is not None:
-                    chain, usage = self.backend.subdivide_edge(task, chain, timed_out, timed_out.error_message)
-                    metrics.llm_input_tokens += usage.input_tokens
-                    metrics.llm_output_tokens += usage.output_tokens
-                    for ir in chain[1:-1]:
-                        self._write_and_build_node(ir, metrics)
-                    continue
-
-                # Handle counterexample -> triage DUV vs REF
-                cex_edge = next((e for e in edges if e.status == "counterexample"), None)
-                if cex_edge is not None:
-                    cex_inputs = cex_edge.counterexample or {}
-                    is_real_bug = bool(cex_inputs) and self._triage_counterexample(task, duv_node, ref_node, cex_inputs)
-                    if is_real_bug:
-                        repaired, duv_node, current_rtl_files, temp_rtl_ctx, bug_conf = self._handle_stage3_repair(
-                            task=task,
-                            cex_inputs=cex_inputs,
-                            current_rtl_files=current_rtl_files,
-                            temp_rtl_ctx=temp_rtl_ctx,
-                            work_rtl_dir=work_rtl_dir,
-                            enable_repair=enable_repair,
-                            repair_count=repair_count,
-                            edges=edges,
-                            proof_cache=proof_cache,
-                            repair_events=repair_events,
-                            metrics=metrics,
-                        )
-                        if not repaired:
-                            metrics.proof_status = "CONFIRMED_BUG" if bug_conf.confirmed else "FAIL"
-                            metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
-                            return VerificationReport(
-                                task_id=task.task_id,
-                                top=task.top,
-                                passed=False,
-                                end_to_end_theorem=None,
-                                ir_chain=[n.node_id for n in chain],
-                                edge_summaries=[],
-                                repair_events=repair_events,
-                                audit_report=None,
-                                metrics=metrics,
-                                error=f"Confirmed RTL bug at {cex_inputs}; repair disabled or unavailable.",
-                            )
-                        repair_count += 1
-                        continue
-
-                    chain, usage = self.backend.revise_ir(task, chain, cex_edge, cex_edge.error_message)
-                    metrics.llm_input_tokens += usage.input_tokens
-                    metrics.llm_output_tokens += usage.output_tokens
-                    for ir in chain[1:-1]:
-                        self._write_and_build_node(ir, metrics)
-                    continue
-
-                # Unrecoverable edge error
-                err_edge = next((e for e in edges if e.status == "error"), edges[0])
-                metrics.proof_status = "ERROR"
+                metrics.proof_status = "MAX_ITERS_EXCEEDED"
                 metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
                 return VerificationReport(
                     task_id=task.task_id,
@@ -629,30 +662,16 @@ class TheoremVOrchestrator:
                     repair_events=repair_events,
                     audit_report=None,
                     metrics=metrics,
-                    error=f"Edge {err_edge.edge_key} failed: {err_edge.error_message}",
+                    error=f"Exceeded max_ir_iters={self.max_ir_iters}",
                 )
-
-            metrics.proof_status = "MAX_ITERS_EXCEEDED"
-            metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
-            return VerificationReport(
-                task_id=task.task_id,
-                top=task.top,
-                passed=False,
-                end_to_end_theorem=None,
-                ir_chain=[n.node_id for n in chain],
-                edge_summaries=[],
-                repair_events=repair_events,
-                audit_report=None,
-                metrics=metrics,
-                error=f"Exceeded max_ir_iters={self.max_ir_iters}",
-            )
         finally:
             if temp_rtl_ctx is not None:
                 temp_rtl_ctx.cleanup()
 
-    def _handle_stage3_repair(
+    async def _handle_stage3_repair(
         self,
         *,
+        session: AgentSession,
         task: VerificationTask,
         cex_inputs: Dict[str, int],
         current_rtl_files: List[Path],
@@ -671,9 +690,8 @@ class TheoremVOrchestrator:
             return False, IRNode("DUV", "duv", "", "", ""), current_rtl_files, temp_rtl_ctx, bug_conf
 
         rtl_source = current_rtl_files[0].read_text(encoding="utf-8")
-        patch_res, usage = self.backend.diagnose_and_patch(task, bug_conf, rtl_source)
-        metrics.llm_input_tokens += usage.input_tokens
-        metrics.llm_output_tokens += usage.output_tokens
+        patch_res, usage = await session.diagnose_and_patch(task, bug_conf, rtl_source)
+        _record_usage(metrics, usage)
         if patch_res is None:
             return False, IRNode("DUV", "duv", "", "", ""), current_rtl_files, temp_rtl_ctx, bug_conf
 
