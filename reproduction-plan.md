@@ -13,7 +13,7 @@ This document defines the architecture, execution contract, and milestones for a
 | :--- | :--- | :--- | :--- |
 | Verilog / SV Frontend | Yosys / RTLIL ([p. 5](https://www.alphaxiv.org/pdf/2611.36857?page=5)) | **Yosys** (`read_verilog -sv` → word-level RTLIL / JSON) | Installed (`0.63+129`) |
 | VHDL Frontend | Extension for user RTL | **GHDL** (`ghdl --synth --out=verilog`) → Yosys RTLIL | Installed (`GHDL 4.1.0`) |
-| Theorem Prover & Kernel | Lean `v4.29.0` + Mathlib + LRAT ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | **Lean 4** (`elan` / `lake`) + cached Mathlib + `bv_decide` | To install in Phase 0 |
+| Theorem Prover & Kernel | Lean `v4.29.0` + Mathlib + LRAT ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | **Lean 4** (`elan` / `lake`) + `bv_decide` (cached Mathlib deferred to Phases 2–3, see `AGENTS.md`) | Installed (`Lean 4.29.0`) |
 | Simulation & Testbench | Verilog simulator ([p. 4](https://www.alphaxiv.org/pdf/2611.36857?page=4), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | **cocotb** + **Verilator** (Python golden refs & bug replay) | Installed (`cocotb 2.1.0`, `Verilator 5.045`) |
 | Model-Checking Baseline | SymbiYosys / HEC ([p. 2](https://www.alphaxiv.org/pdf/2611.36857?page=2), [p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | **SymbiYosys (`sby`)** + **Z3** | Installed (`sby v0.72`, `Z3 4.8.12`) |
 | Reference Translation | C/C++-to-Lean & Sail-to-Lean ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Python/AST ref translator (Python + C/C++) & Sail Lean 4 backend | Built in Phase 2 / Phase 3–4 |
@@ -54,7 +54,7 @@ flowchart TD
 ### Core Technical Pillars
 1. **Hierarchy-Preserving RTL-to-Lean Compiler ([p. 5–6](https://www.alphaxiv.org/pdf/2611.36857?page=5))**:
    - Yosys elaborates Verilog/SV (and GHDL-synthesized VHDL) to word-level RTLIL/JSON *without* flattening or bit-blasting.
-   - Maps ~40 word-level cell types (`$add`, `$sub`, `$mul`, `$mux`, `$pmux`, `$and`, `$or`, `$xor`, `$shl`, `$shr`, `$sshr`, `$eq`, `$lt`, `$dff`, `$sdff`, `$adff`, `$dffe`, `$mem_v2`, etc.) directly to Lean 4 `BitVec` operations.
+   - Maps ~40 word-level cell types (`$add`, `$sub`, `$mul`, `$mux`, `$pmux`, `$and`, `$or`, `$xor`, `$shl`, `$shr`, `$sshr`, `$eq`, `$lt`, `$dff`, `$sdff`, `$adff`, `$aldff`, `$dffe`, etc.) directly to Lean 4 `BitVec` operations (`$mem_v2` lowering and two-phase rising/falling-edge clocking deferred to Phases 3–4; functional `MemArray` primitives are in `Runtime.lean`).
    - Emits per-module `Input`, `State`, `Output` structs, topologically ordered `outputs : State → Input → Output`, and cycle-accurate `step : State → Input → State`.
    - Applies **port-level dependency splitting** (Fig. 4, [p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) so parent modules evaluate each submodule output independently with only its dependent inputs, eliminating false combinational loops while preserving module hierarchy.
 2. **cocotb + Python Verification Integration**:
@@ -89,7 +89,7 @@ flowchart TD
 ## 4. Milestones & Exit Criteria (Phases 0–2)
 
 ### Phase 0: Environment & Lean 4 Runtime Bootstrap
-- **M0.1 — Toolchain Setup**: Install `elan`, Lean `v4.29.0`, and precompiled Mathlib (`lake exe cache get`); initialize `lean/` lake workspace and Python `uv` environment linked with `cocotb 2.1.0`.
+- **M0.1 — Toolchain Setup**: Install `elan` and Lean `v4.29.0` (cached Mathlib `lake exe cache get` deferred to Phases 2–3 per `AGENTS.md`); initialize `lean/` lake workspace and Python `uv` environment linked with `cocotb 2.1.0`.
 - **M0.2 — Lean RTL Runtime & `bv_decide` Smoke Test**: Implement core Lean 4 `BitVec` helper primitives (signed/unsigned ops, shifts, muxes, slice/concat, memory arrays) and verify a 32-bit arithmetic identity with `bv_decide` and `#print axioms`.
   - *Exit Gate*: `lake build` succeeds in $< 15\text{s}$ with zero `sorry` and clean axioms; `yosys`, `ghdl`, `verilator`, and `cocotb` pass a combined smoke script.
 
