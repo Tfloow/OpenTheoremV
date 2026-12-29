@@ -1,0 +1,28 @@
+import TheoremV.Generated.Shift_add_mul_vhdl
+import TheoremV.Ref.ShiftAddMul
+
+/-!
+# DUV Transaction Wrapper for `shift_add_mul_vhdl`
+
+Lifts the cycle-accurate compiled RTL FSM (`init`, `outputs`, `step`)
+to a transaction-level function `Ref.Input -> Ref.Output`.
+-/
+
+namespace TheoremV.Proofs.ShiftAddMulVhdl.DuvWrapper
+
+@[inline, simp]
+def runSteps (n : Nat) (st : TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.State) (inp : TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.Input) : TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.State :=
+  match n with
+  | 0 => st
+  | k + 1 => runSteps k (TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.step st inp) inp
+
+def eval (inp : TheoremV.Ref.ShiftAddMul.Input) : TheoremV.Ref.ShiftAddMul.Output :=
+  let st0 := TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.init
+  let st1 := TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.step (TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.step st0 { a := 0#8, b := 0#8, rst := 1#1, start := 0#1 }) { a := 0#8, b := 0#8, rst := 1#1, start := 0#1 }
+  let st2 := TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.step st1 { a := inp.a, b := inp.b, rst := 0#1, start := 1#1 }
+  let stDone := runSteps 8 st2 { a := inp.a, b := inp.b, rst := 0#1, start := 0#1 }
+  let out := TheoremV.Generated.Shift_add_mul_vhdl.Shift_add_mul_vhdl.outputs stDone { a := inp.a, b := inp.b, rst := 0#1, start := 0#1 }
+  { product := out.product }
+
+end TheoremV.Proofs.ShiftAddMulVhdl.DuvWrapper
+-- duv_rtl_fingerprint: abfd57216e40debf
