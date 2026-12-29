@@ -8,12 +8,15 @@ and verification-guided RTL repair (`paper.pdf` Section III-B, Fig. 2).
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger("theoremv.orchestrator")
 
 from agent.diff_filter import run_lean_diff_filter
 from agent.llm_backend import AgentBackend, AgentSession, TokenUsage
@@ -399,6 +402,7 @@ class TheoremVOrchestrator:
         proof_cache: Dict[str, EdgeProofResult] = {}
 
         # Stage 1a: Translate Python golden REF -> Lean 4 REF module and build it
+        logger.info("[%s] Stage 1a: translating & building Lean REF (%s)", task.task_id, task.ref_spec.lean_module)
         ref_path = module_to_lean_path(self.lean_dir, task.ref_spec.lean_module)
         ref_code = translate_python_ref_to_lean(task.ref_spec, out_lean=ref_path)
         ref_node = IRNode(
@@ -421,14 +425,25 @@ class TheoremVOrchestrator:
 
         try:
             # Stage 1b: Compile DUV + pass >= 10,000-cycle translator soundness gate
+            logger.info("[%s] Stage 1b: compiling DUV & validating %d cycles via cocotb", task.task_id, task.soundness_cycles)
             duv_node = self._compile_and_validate_duv(task, current_rtl_files, metrics)
+            logger.info("[%s] Stage 1b passed (%d cycles, 0 mismatches)", task.task_id, metrics.translator_validation_cycles)
 
+            chain: List[IRNode] = [duv_node, ref_node]
             async with self.backend.open_session(task, self.lean_dir) as session:
                 # Stage 2: Propose initial Speculated IR chain
+                logger.info("[%s] Stage 2: proposing initial Speculated IR chain", task.task_id)
                 proposed_irs, usage = await session.propose_ir_chain(task, duv_node, ref_node)
                 _record_usage(metrics, usage)
-                chain: List[IRNode] = [duv_node, *proposed_irs, ref_node]
+                chain = [duv_node, *proposed_irs, ref_node]
+                logger.info(
+                    "[%s] proposed chain: %s (tokens=%d)",
+                    task.task_id,
+                    " ≡ ".join(n.node_id for n in chain),
+                    usage.total,
+                )
                 for ir in proposed_irs:
+                    logger.info("[%s] building %s (%s)", task.task_id, ir.node_id, ir.lean_module)
                     self._write_and_build_node(ir, metrics)
 
                 ref_input_type = f"{task.ref_spec.lean_namespace}.Input"
@@ -439,6 +454,13 @@ class TheoremVOrchestrator:
                     chain[0] = duv_node
                     edges = self._build_edges(task, chain)
                     nodes_by_id = {n.node_id: n for n in chain}
+                    logger.info(
+                        "[%s] IR iteration %d/%d: chain=%s",
+                        task.task_id,
+                        ir_iter,
+                        self.max_ir_iters,
+                        " ≡ ".join(n.node_id for n in chain),
+                    )
 
                     # 2a. Fast native Lean differential filtering on every uncached edge
                     filter_failure: Optional[Tuple[ProofEdge, Dict[str, int], str]] = None
@@ -447,6 +469,7 @@ class TheoremVOrchestrator:
                             edge.status = "proved"
                             continue
                         metrics.filter_runs += 1
+                        logger.info("[%s] diff-filtering edge %s (%d samples)", task.task_id, edge.edge_key, self.filter_samples)
                         fres = run_lean_diff_filter(
                             lhs=nodes_by_id[edge.lhs_id],
                             rhs=nodes_by_id[edge.rhs_id],
@@ -459,6 +482,7 @@ class TheoremVOrchestrator:
                             timeout_s=self.edge_timeout_s,
                         )
                         if not fres.passed:
+                            logger.warning("[%s] diff-filter mismatch on %s: %s", task.task_id, edge.edge_key, fres.error or fres.first_counterexample)
                             cex = (
                                 fres.first_counterexample["inputs"]
                                 if fres.first_counterexample and "inputs" in fres.first_counterexample
@@ -468,6 +492,7 @@ class TheoremVOrchestrator:
                             filter_failure = (edge, cex, fb)
                             break
                         edge.status = "filtered"
+                        logger.info("[%s] diff-filter PASSED on %s (%.2fs)", task.task_id, edge.edge_key, fres.elapsed_s)
 
                     if filter_failure is not None:
                         bad_edge, cex_inputs, feedback = filter_failure
@@ -583,6 +608,10 @@ class TheoremVOrchestrator:
                     # Handle timeouts -> subdivide edge
                     timed_out = next((e for e in edges if e.status == "timeout"), None)
                     if timed_out is not None:
+                        logger.info("[%s] subdividing timed-out edge %s", task.task_id, timed_out.edge_key)
+                        stale_edge_path = module_to_lean_path(self.lean_dir, timed_out.lean_module)
+                        if stale_edge_path.exists():
+                            stale_edge_path.unlink()
                         chain, usage = await session.subdivide_edge(task, chain, timed_out, timed_out.error_message)
                         _record_usage(metrics, usage)
                         for ir in chain[1:-1]:
@@ -664,6 +693,22 @@ class TheoremVOrchestrator:
                     metrics=metrics,
                     error=f"Exceeded max_ir_iters={self.max_ir_iters}",
                 )
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            logger.error("[%s] Verification timed out: %s", task.task_id, exc)
+            metrics.proof_status = "TIMEOUT"
+            metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
+            return VerificationReport(
+                task_id=task.task_id,
+                top=task.top,
+                passed=False,
+                end_to_end_theorem=None,
+                ir_chain=[n.node_id for n in chain] if "chain" in locals() else ["DUV", "REF"],
+                edge_summaries=[],
+                repair_events=repair_events,
+                audit_report=None,
+                metrics=metrics,
+                error=f"Timeout: {exc}",
+            )
         finally:
             if temp_rtl_ctx is not None:
                 temp_rtl_ctx.cleanup()

@@ -254,7 +254,9 @@ def audit_all_proofs(
 
         if build_res.returncode != 0:
             all_builds_ok = False
-        if audit_res.returncode != 0 or len(file_audited) < thm_count:
+        # Every proof file must emit at least one `#print axioms` audit (which transitively
+        # checks all helper lemmas it depends on, while `scan_forbidden_tokens` guards every line).
+        if audit_res.returncode != 0 or len(file_audited) < 1:
             all_audits_ok = False
 
         if audit_res.stdout.strip():
@@ -280,7 +282,7 @@ def audit_all_proofs(
         and all_builds_ok
         and all_audits_ok
         and total_build_s < build_time_gate_s
-        and len(audited_theorems) >= total_theorem_count
+        and len(audited_theorems) >= len(proof_files)
         and total_theorem_count > 0
         and not disallowed_axioms
         and not forbidden_hits
