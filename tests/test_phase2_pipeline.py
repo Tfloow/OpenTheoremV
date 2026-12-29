@@ -253,7 +253,7 @@ def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
 
     if has_lake():
         good = json.loads(tool("theorem ok : True := trivial\n#print axioms ok\n"))
-        assert good["ok"] is True
+        assert good["ok"] is True, good
         assert good["audited_theorems"] == {"ok": []}
         assert good["disallowed_axioms"] == {}
 
@@ -261,7 +261,7 @@ def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
         with_helper = json.loads(
             tool("private theorem helper : True := trivial\ntheorem main_thm : True := helper\n#print axioms main_thm\n")
         )
-        assert with_helper["ok"] is True
+        assert with_helper["ok"] is True, with_helper
         assert with_helper["audited_theorems"] == {"main_thm": []}
         assert with_helper["disallowed_axioms"] == {}
 

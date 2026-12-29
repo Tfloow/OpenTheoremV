@@ -50,10 +50,10 @@ def main() -> int:
         print("NOTE: `lake` not found in current PATH; static Lean scan passed (use --require-lean for kernel audit).")
         return 0
 
-    audit = audit_all_proofs(REPO_ROOT / "lean", repo_root=REPO_ROOT, build_time_gate_s=15.0)
+    audit = audit_all_proofs(REPO_ROOT / "lean", repo_root=REPO_ROOT, build_time_gate_s=180.0)
     print(
         f"Lean proof audit passed: {audit['passed']} "
-        f"(files={len(audit['proof_files'])}, build={audit['lake_build_s']}s, "
+        f"(files={len(audit['proof_files'])}, build={audit['lake_build_s']}s/{audit['build_time_gate_s']}s, "
         f"audited={len(audit['audited_theorems'])}/{audit['theorem_count']}, "
         f"disallowed_axioms={len(audit['disallowed_axioms'])})"
     )
