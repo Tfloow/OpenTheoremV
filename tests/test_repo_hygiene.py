@@ -76,9 +76,9 @@ def test_pyproject_declares_core_dependencies_and_uv_lock_exists():
 
 
 def test_no_proprietary_eda_invocations_in_python_sources():
-    """Enforce AGENTS.md Contract #1 (Zero Proprietary EDA) across compiler/, verification/, scripts/."""
+    """Enforce AGENTS.md Contract #1 (Zero Proprietary EDA) across compiler/, verification/, agent/, scripts/."""
     hits: list[str] = []
-    for folder in ("compiler", "verification", "scripts"):
+    for folder in ("compiler", "verification", "agent", "scripts"):
         for py_file in sorted((REPO_ROOT / folder).rglob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
