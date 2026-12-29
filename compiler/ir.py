@@ -3,89 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Set, Union
+from typing import Dict, List, Union
+
+from compiler.cell_registry import COMB_CELL_TYPES, DFF_CELL_TYPES
 
 BitRef = Union[int, str]  # integer net ID or constant '0', '1', 'x', 'z'
-
-# Sequential (state-holding) Yosys cell types
-DFF_CELL_TYPES: Set[str] = {
-    "$dff",
-    "$dffe",
-    "$sdff",
-    "$sdffe",
-    "$sdffce",
-    "$adff",
-    "$adffe",
-    "$aldff",
-    "$_DFF_P_",
-    "$_DFF_N_",
-    "$_DFFE_PP_",
-    "$_DFFE_PN_",
-    "$_DFFE_NP_",
-    "$_DFFE_NN_",
-    "$_SDFF_PP0_",
-    "$_SDFF_PP1_",
-    "$_SDFF_PN0_",
-    "$_SDFF_PN1_",
-    "$_ADFF_PP0_",
-    "$_ADFF_PP1_",
-    "$_ADFF_PN0_",
-    "$_ADFF_PN1_",
-}
-
-# Combinational primitive Yosys cell types
-COMB_CELL_TYPES: Set[str] = {
-    # Word-level unary
-    "$not",
-    "$pos",
-    "$neg",
-    "$reduce_and",
-    "$reduce_or",
-    "$reduce_xor",
-    "$reduce_xnor",
-    "$reduce_bool",
-    "$logic_not",
-    # Word-level binary
-    "$and",
-    "$or",
-    "$xor",
-    "$xnor",
-    "$shl",
-    "$shr",
-    "$sshl",
-    "$sshr",
-    "$shift",
-    "$shiftx",
-    "$eq",
-    "$ne",
-    "$eqx",
-    "$nex",
-    "$lt",
-    "$le",
-    "$gt",
-    "$ge",
-    "$add",
-    "$sub",
-    "$mul",
-    "$logic_and",
-    "$logic_or",
-    # Word-level muxes
-    "$mux",
-    "$pmux",
-    # Gate-level combinational
-    "$_NOT_",
-    "$_BUF_",
-    "$_AND_",
-    "$_NAND_",
-    "$_OR_",
-    "$_NOR_",
-    "$_XOR_",
-    "$_XNOR_",
-    "$_ANDNOT_",
-    "$_ORNOT_",
-    "$_MUX_",
-    "$_NMUX_",
-}
 
 
 def parse_param_int(val: Union[int, str], default: int = 0) -> int:

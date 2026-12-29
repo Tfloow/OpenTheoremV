@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from compiler.cell_registry import COMB_CELL_EMITTERS, DFF_CELL_EMITTERS
 from compiler.dep_analysis import analyze_design
 from compiler.frontend import elaborate_to_yosys_json
-from compiler.ir import parse_yosys_json
+from compiler.ir import COMB_CELL_TYPES, DFF_CELL_TYPES, parse_yosys_json
 from compiler.lean_emitter import emit_design_lean
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -97,3 +100,55 @@ def test_aldff_cell_emission():
     lean_src = emit_design_lean(design, "TheoremV.Test.AldffMod")
     assert "namespace Aldff_mod" in lean_src
     assert "(if (inp.aload) == 1#1 then (inp.ad) else (inp.d))" in lean_src
+
+
+def test_cell_registry_single_source_of_truth():
+    """IR cell sets must be derived directly from emitter registries with no overlap."""
+    assert COMB_CELL_TYPES == frozenset(COMB_CELL_EMITTERS.keys())
+    assert DFF_CELL_TYPES == frozenset(DFF_CELL_EMITTERS.keys())
+    assert COMB_CELL_TYPES.isdisjoint(DFF_CELL_TYPES)
+
+
+def test_unregistered_cell_points_to_cell_registry():
+    """Unsupported Yosys cells fail early with an actionable error naming compiler/cell_registry.py."""
+    raw = {
+        "modules": {
+            "bad_mod": {
+                "ports": {
+                    "a": {"direction": "input", "bits": [2]},
+                    "y": {"direction": "output", "bits": [3]},
+                },
+                "cells": {
+                    "$unknown_0": {
+                        "type": "$fake_unsupported_cell",
+                        "parameters": {},
+                        "port_directions": {"A": "input", "Y": "output"},
+                        "connections": {"A": [2], "Y": [3]},
+                    }
+                },
+                "netnames": {},
+            }
+        }
+    }
+    design = parse_yosys_json(raw, top="bad_mod")
+    with pytest.raises(NotImplementedError, match=r"compiler/cell_registry\.py"):
+        emit_design_lean(design, "TheoremV.Test.BadMod")
+
+
+@pytest.mark.parametrize(
+    ("rtl_rel", "top", "generated_rel"),
+    [
+        ("benchmarks/phase1/alu32.v", "alu32", "lean/TheoremV/Generated/Alu32.lean"),
+        ("benchmarks/phase1/acc_fsm.sv", "acc_fsm", "lean/TheoremV/Generated/Acc_fsm.lean"),
+        ("benchmarks/phase1/false_loop_hier.v", "false_loop_hier", "lean/TheoremV/Generated/False_loop_hier.lean"),
+        ("benchmarks/phase1/mac_vhdl.vhd", "mac_vhdl", "lean/TheoremV/Generated/Mac_vhdl.lean"),
+    ],
+)
+def test_phase1_benchmarks_emit_deterministically(rtl_rel: str, top: str, generated_rel: str):
+    """Compiled Lean output matches checked-in generated models deterministically."""
+    raw, _ = elaborate_to_yosys_json([REPO_ROOT / rtl_rel], top=top, flatten=False)
+    design = parse_yosys_json(raw, top=top)
+    mod_camel = top[0].upper() + top[1:]
+    emitted = emit_design_lean(design, f"TheoremV.Generated.{mod_camel}")
+    expected = (REPO_ROOT / generated_rel).read_text(encoding="utf-8")
+    assert emitted == expected

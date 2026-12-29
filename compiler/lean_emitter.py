@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple, Union
 
+from compiler.cell_registry import COMB_CELL_EMITTERS, DFF_CELL_EMITTERS
 from compiler.dep_analysis import CombNode, ModuleAnalysis, analyze_design
 from compiler.frontend import elaborate_to_yosys_json
 from compiler.ir import BitRef, Cell, Design, Module, parse_yosys_json
@@ -214,119 +215,13 @@ class ModuleEmitter:
         return expr
 
     def _emit_comb_cell(self, cell: Cell) -> str:
-        t = cell.cell_type
-        conns = cell.connections
-        y_bits = next(iter(cell.output_ports().values()))
-        yw = len(y_bits)
-
-        def arg(name: str) -> str:
-            return self._bits_to_expr(conns[name])
-
-        def bstr(val: bool) -> str:
-            return "true" if val else "false"
-
-        aS = bstr(cell.param_bool("A_SIGNED"))
-        bS = bstr(cell.param_bool("B_SIGNED"))
-
-        # Unary word-level
-        if t == "$pos":
-            return f"yosysPos {aS} {yw} ({arg('A')})"
-        if t == "$not":
-            return f"yosysNot {aS} {yw} ({arg('A')})"
-        if t == "$neg":
-            return f"yosysNeg {aS} {yw} ({arg('A')})"
-        if t == "$reduce_and":
-            return f"yosysReduceAnd {yw} ({arg('A')})"
-        if t == "$reduce_or":
-            return f"yosysReduceOr {yw} ({arg('A')})"
-        if t == "$reduce_bool":
-            return f"yosysReduceBool {yw} ({arg('A')})"
-        if t == "$reduce_xor":
-            return f"yosysReduceXor {yw} ({arg('A')})"
-        if t == "$reduce_xnor":
-            return f"yosysReduceXnor {yw} ({arg('A')})"
-        if t == "$logic_not":
-            return f"yosysLogicNot {yw} ({arg('A')})"
-
-        # Binary word-level
-        bin_map = {
-            "$and": "yosysAnd",
-            "$or": "yosysOr",
-            "$xor": "yosysXor",
-            "$xnor": "yosysXnor",
-            "$add": "yosysAdd",
-            "$sub": "yosysSub",
-            "$mul": "yosysMul",
-            "$eq": "yosysEq",
-            "$eqx": "yosysEq",
-            "$ne": "yosysNe",
-            "$nex": "yosysNe",
-            "$lt": "yosysLt",
-            "$le": "yosysLe",
-            "$gt": "yosysGt",
-            "$ge": "yosysGe",
-        }
-        if t in bin_map:
-            return f"{bin_map[t]} {aS} {bS} {yw} ({arg('A')}) ({arg('B')})"
-
-        if t == "$logic_and":
-            return f"yosysLogicAnd {yw} ({arg('A')}) ({arg('B')})"
-        if t == "$logic_or":
-            return f"yosysLogicOr {yw} ({arg('A')}) ({arg('B')})"
-
-        if t == "$shl":
-            return f"yosysShl {aS} {yw} ({arg('A')}) ({arg('B')})"
-        if t == "$sshl":
-            return f"yosysSshl {aS} {yw} ({arg('A')}) ({arg('B')})"
-        if t == "$shr":
-            return f"yosysShr {aS} {yw} ({arg('A')}) ({arg('B')})"
-        if t == "$sshr":
-            return f"yosysSshr {aS} {yw} ({arg('A')}) ({arg('B')})"
-        if t in ("$shift", "$shiftx"):
-            return f"yosysShift {aS} {bS} {yw} ({arg('A')}) ({arg('B')})"
-
-        if t == "$mux":
-            return f"yosysMux ({arg('A')}) ({arg('B')}) ({arg('S')})"
-
-        if t == "$pmux":
-            s_bits = conns["S"]
-            b_bits = conns["B"]
-            s_w = len(s_bits)
-            expr = f"({arg('A')})"
-            # Build nested if-chain over one-hot select bits
-            for k in range(s_w):
-                sel_k = self._bits_to_expr([s_bits[k]])
-                slice_k = self._bits_to_expr(b_bits[k * yw : (k + 1) * yw])
-                expr = f"(if ({sel_k}) == 1#1 then ({slice_k}) else {expr})"
-            return expr
-
-        # Gate-level combinational cells (1-bit)
-        if t == "$_BUF_":
-            return f"({arg('A')})"
-        if t == "$_NOT_":
-            return f"(~~~({arg('A')}))"
-        if t == "$_AND_":
-            return f"(({arg('A')}) &&& ({arg('B')}))"
-        if t == "$_NAND_":
-            return f"(~~~(({arg('A')}) &&& ({arg('B')})))"
-        if t == "$_OR_":
-            return f"(({arg('A')}) ||| ({arg('B')}))"
-        if t == "$_NOR_":
-            return f"(~~~(({arg('A')}) ||| ({arg('B')})))"
-        if t == "$_XOR_":
-            return f"(({arg('A')}) ^^^ ({arg('B')}))"
-        if t == "$_XNOR_":
-            return f"(~~~(({arg('A')}) ^^^ ({arg('B')})))"
-        if t == "$_ANDNOT_":
-            return f"(({arg('A')}) &&& (~~~({arg('B')})))"
-        if t == "$_ORNOT_":
-            return f"(({arg('A')}) ||| (~~~({arg('B')})))"
-        if t == "$_MUX_":
-            return f"yosysMux ({arg('A')}) ({arg('B')}) ({arg('S')})"
-        if t == "$_NMUX_":
-            return f"(~~~(yosysMux ({arg('A')}) ({arg('B')}) ({arg('S')})))"
-
-        raise NotImplementedError(f"Unsupported combinational cell '{t}' in module '{self.mod.name}'")
+        emitter = COMB_CELL_EMITTERS.get(cell.cell_type)
+        if emitter is None:
+            raise NotImplementedError(
+                f"Unsupported combinational cell '{cell.cell_type}' in module '{self.mod.name}'. "
+                f"Register it in compiler/cell_registry.py (COMB_CELL_EMITTERS)."
+            )
+        return emitter(cell, self._bits_to_expr)
 
     def _emit_comb_node_binding(self, node: CombNode) -> str:
         if node[0] == "cell":
@@ -359,91 +254,14 @@ class ModuleEmitter:
             return f"  let {vname} := {child_mod_lean}.{out_fn} {sub_st} {inp_lit}"
 
     def _emit_dff_next(self, cname: str, cell: Cell) -> str:
-        t = cell.cell_type
+        emitter = DFF_CELL_EMITTERS.get(cell.cell_type)
+        if emitter is None:
+            raise NotImplementedError(
+                f"Unsupported DFF cell '{cell.cell_type}' in module '{self.mod.name}'. "
+                f"Register it in compiler/cell_registry.py (DFF_CELL_EMITTERS)."
+            )
         st_cur = f"st.{self.dff_fields[cname]}"
-        d_expr = self._bits_to_expr(cell.connections["D"])
-        w = len(cell.connections["Q"])
-
-        if t in ("$dff", "$_DFF_P_", "$_DFF_N_"):
-            return d_expr
-
-        if t == "$dffe":
-            en_expr = self._bits_to_expr(cell.connections["EN"])
-            en_pol = "1#1" if cell.param_bool("EN_POLARITY", True) else "0#1"
-            return f"(if ({en_expr}) == {en_pol} then ({d_expr}) else {st_cur})"
-
-        if t in ("$_DFFE_PP_", "$_DFFE_NP_"):
-            en_expr = self._bits_to_expr(cell.connections["E"])
-            return f"(if ({en_expr}) == 1#1 then ({d_expr}) else {st_cur})"
-        if t in ("$_DFFE_PN_", "$_DFFE_NN_"):
-            en_expr = self._bits_to_expr(cell.connections["E"])
-            return f"(if ({en_expr}) == 0#1 then ({d_expr}) else {st_cur})"
-
-        if t == "$sdff":
-            srst_expr = self._bits_to_expr(cell.connections["SRST"])
-            srst_pol = "1#1" if cell.param_bool("SRST_POLARITY", True) else "0#1"
-            srst_val = cell.param_int("SRST_VALUE", 0)
-            return f"(if ({srst_expr}) == {srst_pol} then BitVec.ofNat {w} {srst_val} else ({d_expr}))"
-
-        if t == "$sdffe":
-            srst_expr = self._bits_to_expr(cell.connections["SRST"])
-            srst_pol = "1#1" if cell.param_bool("SRST_POLARITY", True) else "0#1"
-            srst_val = cell.param_int("SRST_VALUE", 0)
-            en_expr = self._bits_to_expr(cell.connections["EN"])
-            en_pol = "1#1" if cell.param_bool("EN_POLARITY", True) else "0#1"
-            return (
-                f"(if ({srst_expr}) == {srst_pol} then BitVec.ofNat {w} {srst_val} "
-                f"else if ({en_expr}) == {en_pol} then ({d_expr}) else {st_cur})"
-            )
-
-        if t == "$sdffce":
-            srst_expr = self._bits_to_expr(cell.connections["SRST"])
-            srst_pol = "1#1" if cell.param_bool("SRST_POLARITY", True) else "0#1"
-            srst_val = cell.param_int("SRST_VALUE", 0)
-            en_expr = self._bits_to_expr(cell.connections["EN"])
-            en_pol = "1#1" if cell.param_bool("EN_POLARITY", True) else "0#1"
-            return (
-                f"(if ({en_expr}) == {en_pol} then "
-                f"(if ({srst_expr}) == {srst_pol} then BitVec.ofNat {w} {srst_val} else ({d_expr})) "
-                f"else {st_cur})"
-            )
-
-        if t == "$aldff":
-            aload_expr = self._bits_to_expr(cell.connections["ALOAD"])
-            aload_pol = "1#1" if cell.param_bool("ALOAD_POLARITY", True) else "0#1"
-            ad_expr = self._bits_to_expr(cell.connections["AD"])
-            return f"(if ({aload_expr}) == {aload_pol} then ({ad_expr}) else ({d_expr}))"
-
-        if t == "$adff":
-            arst_expr = self._bits_to_expr(cell.connections["ARST"])
-            arst_pol = "1#1" if cell.param_bool("ARST_POLARITY", True) else "0#1"
-            arst_val = cell.param_int("ARST_VALUE", 0)
-            return f"(if ({arst_expr}) == {arst_pol} then BitVec.ofNat {w} {arst_val} else ({d_expr}))"
-
-        if t == "$adffe":
-            arst_expr = self._bits_to_expr(cell.connections["ARST"])
-            arst_pol = "1#1" if cell.param_bool("ARST_POLARITY", True) else "0#1"
-            arst_val = cell.param_int("ARST_VALUE", 0)
-            en_expr = self._bits_to_expr(cell.connections["EN"])
-            en_pol = "1#1" if cell.param_bool("EN_POLARITY", True) else "0#1"
-            return (
-                f"(if ({arst_expr}) == {arst_pol} then BitVec.ofNat {w} {arst_val} "
-                f"else if ({en_expr}) == {en_pol} then ({d_expr}) else {st_cur})"
-            )
-
-        if t in ("$_SDFF_PP0_", "$_SDFF_PP1_", "$_SDFF_PN0_", "$_SDFF_PN1_"):
-            r_expr = self._bits_to_expr(cell.connections["R"])
-            r_pol = "1#1" if t[8] == "P" else "0#1"
-            r_val = "1#1" if t[9] == "1" else "0#1"
-            return f"(if ({r_expr}) == {r_pol} then {r_val} else ({d_expr}))"
-
-        if t in ("$_ADFF_PP0_", "$_ADFF_PP1_", "$_ADFF_PN0_", "$_ADFF_PN1_"):
-            r_expr = self._bits_to_expr(cell.connections["R"])
-            r_pol = "1#1" if t[8] == "P" else "0#1"
-            r_val = "1#1" if t[9] == "1" else "0#1"
-            return f"(if ({r_expr}) == {r_pol} then {r_val} else ({d_expr}))"
-
-        raise NotImplementedError(f"Unsupported DFF cell '{t}' in module '{self.mod.name}'")
+        return emitter(cell, st_cur, self._bits_to_expr)
 
     def emit(self) -> str:
         mod_lean = self.mod_lean_names[self.mod.name]

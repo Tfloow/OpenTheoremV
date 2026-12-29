@@ -144,7 +144,8 @@ def _analyze_module(
             node_input_bits[node] = dep_bits
         else:
             raise NotImplementedError(
-                f"Unsupported Yosys cell type '{cell.cell_type}' (instance '{cname}' in module '{mod.name}')"
+                f"Unsupported Yosys cell type '{cell.cell_type}' (instance '{cname}' in module '{mod.name}'). "
+                f"Register it in compiler/cell_registry.py (COMB_CELL_EMITTERS or DFF_CELL_EMITTERS)."
             )
 
     # 4. Build combinational DAG adjacency and topological sort
