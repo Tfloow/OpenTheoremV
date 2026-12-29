@@ -7,7 +7,7 @@ Open-source reproduction of *QiMeng-TheoremV: Agentic Theorem Proving with Specu
 External tools: `yosys`, `verilator`, `ghdl`, `sby`, `z3`, `elan` (Lean `v4.29.0`). Python dependencies are in [`pyproject.toml`](pyproject.toml).
 
 ```bash
-uv run pytest -v
+uv run python scripts/check.py --require-lean
 uv run python scripts/verify_phase0_1.py
 ```
 

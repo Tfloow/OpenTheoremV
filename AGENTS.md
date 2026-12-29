@@ -22,8 +22,8 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 | Mathlib dependency | Lean `v4.29.0` with Mathlib ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Lean `v4.29.0` core (`BitVec`, `bv_decide`) in Phases 0 to 1; Mathlib deferred to Phases 2 to 3 | Keeps builds at 2 to 3 seconds until FPU and algebraic proofs. |
 | Commercial HEC baseline | X-EPIC GalaxFV HEC ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | SymbiYosys (`sby`) and Z3 | Zero proprietary EDA tools. |
 | Per-output function shape | `add.outputs { a := x_out, b := b }.y` ([p. 6, Fig. 4](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Dedicated `out_<port>` functions alongside `outputs` (`compiler/lean_emitter.py`) | Avoids evaluating sibling output cones while matching Fig. 4(c) zeroed-unused-input semantics. |
-| Memory cell lowering (`$mem_v2`) | Register files and memories in PicoRV32 and RIDECORE ([p. 6 to 8](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | `MemArray` helpers in `lean/TheoremV/Runtime.lean`; `$mem_v2` lowering deferred to Phases 3 to 4 | Needed only for PicoRV32 and RIDECORE. |
-| Two-phase clocking and async reset | Two-phase rising/falling-edge stepping ([p. 7](https://www.alphaxiv.org/pdf/2611.36857?page=7)) | Single-phase `step`; async reset/load evaluated at `step` boundary; two-phase deferred to Phase 4 | Sufficient for single-clock Phase 1 to 3 circuits. |
+| Memory cell lowering (`$mem_v2`) | Register files and memories in PicoRV32 and RIDECORE ([p. 6 to 8](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | `MemArray` helpers in `lean/TheoremV/Runtime.lean`; `$mem_v2` lowering deferred to Phases 3 to 4 (`compiler/cell_registry.py`) | Needed only for PicoRV32 and RIDECORE. |
+| Two-phase clocking and async reset | Two-phase rising/falling-edge stepping ([p. 7](https://www.alphaxiv.org/pdf/2611.36857?page=7)) | Single-phase `step`; async reset/load evaluated at `step` boundary (`compiler/cell_registry.py`, `compiler/lean_emitter.py`, `verification/cocotb_runner.py`); two-phase deferred to Phase 4 | Sufficient for single-clock Phase 1 to 3 circuits. |
 
 ## Verification contract
 
@@ -32,3 +32,17 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 3. **Translator soundness gate.** Every compiled Lean 4 RTL model must pass bit-exact cocotb differential validation over at least 10,000 cycles with 0 mismatches before proof search begins.
 4. **Confirmed bug standard.** Reproduce any reported RTL defect on the original unmodified RTL using cocotb against the native reference model.
 5. **Sequential commits and sync.** Commit changes sequentially in atomic commits and push to `github` after each milestone or change set.
+
+## Rules and enforcement
+
+Run `uv run python scripts/check.py --require-lean` locally (same command as `.github/workflows/ci.yml`).
+
+| Rule | Enforced by | Level |
+| :--- | :--- | :--- |
+| Single Yosys cell registry (IR sets cannot drift from emitters) | `compiler/cell_registry.py` (`COMB_CELL_TYPES`/`DFF_CELL_TYPES` derived from emitter maps) + `tests/test_compiler.py` | Architecture (1) |
+| Zero `sorry`, `admit`, or custom axioms across all proof files | `verification/proof_audit.py` + `scripts/check.py --require-lean` + `.github/workflows/ci.yml` + `tests/test_proof_audit.py` | Lint / CI (2) |
+| Translator soundness gate ($\ge 10{,}000$ post-reset cycles, 0 mismatches, X/Z/U rejected) | `MIN_SOUNDNESS_CYCLES` & `ValidationResult.passed_soundness_gate` (`verification/diff_validator.py`), `verification/cocotb_runner.py`, `tests/test_verification_soundness.py`, `scripts/verify_phase0_1.py` | Check + Test (2–3) |
+| Zero proprietary EDA tools | `tests/test_repo_hygiene.py::test_no_proprietary_eda_invocations_in_python_sources` | Lint / CI (2) |
+| Managed Python dependencies (`uv`) | `tests/test_repo_hygiene.py::test_pyproject_declares_core_dependencies_and_uv_lock_exists` + `uv sync --frozen` in CI | Lint / CI (2) |
+| Highlight every divergence from `paper.pdf` | `tests/test_repo_hygiene.py::test_agents_divergence_table_files_exist_and_carry_docstring_note` + agent judgment for new divergences | Check (2) + Judgment (4) |
+| Confirmed bug standard and sequential commits / sync | Operator/agent review (bug replay harness in Phase 2+) | Judgment (4) |
