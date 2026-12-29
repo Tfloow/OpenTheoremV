@@ -237,17 +237,189 @@ def test_agy_backend_persistent_planner_and_isolated_prover_sessions():
 
 def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
     import json
+    from unittest.mock import patch
     from agent.agy_backend import make_check_lean_candidate_tool
+    from verification.proof_audit import has_lake
 
     tool = make_check_lean_candidate_tool(REPO_ROOT / "lean", timeout_s=30.0)
     bad = json.loads(tool("theorem bad : True := by sorry\n"))
     assert bad["ok"] is False
     assert bad["forbidden_hits"]
 
-    good = json.loads(tool("theorem ok : True := trivial\n#print axioms ok\n"))
-    assert good["ok"] is True
-    assert good["audited_theorems"] == {"ok": []}
-    assert good["disallowed_axioms"] == {}
+    with patch("agent.agy_backend.subprocess.run", side_effect=FileNotFoundError("lake")):
+        missing = json.loads(tool("theorem ok : True := trivial\n#print axioms ok\n"))
+        assert missing["ok"] is False
+        assert "lake" in missing["stderr"].lower()
+
+    if has_lake():
+        good = json.loads(tool("theorem ok : True := trivial\n#print axioms ok\n"))
+        assert good["ok"] is True
+        assert good["audited_theorems"] == {"ok": []}
+        assert good["disallowed_axioms"] == {}
+
+
+def test_extract_code_block_picks_final_block_and_handles_empty():
+    from agent.llm_backend import extract_code_block
+
+    multi = (
+        "Draft:\n```lean\ntheorem draft : True := by sorry\n```\n"
+        "Final:\n```lean\ntheorem final_ok : True := trivial\n#print axioms final_ok\n```\n"
+    )
+    assert extract_code_block(multi, "lean") == "theorem final_ok : True := trivial\n#print axioms final_ok\n"
+    assert extract_code_block("", "lean") == ""
+    assert extract_code_block("   \n\t ", "") == ""
+
+
+def test_build_prove_edge_prompt_requires_namespace_and_qualified_axioms():
+    from agent.llm_backend import build_prove_edge_prompt
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval", "def eval := 1")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval", "def eval := 1")
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+
+    prompt = build_prove_edge_prompt(duv, ir1, edge, mention_check_tool=True)
+    assert f"namespace {edge.lean_module}" in prompt
+    assert f"end {edge.lean_module}" in prompt
+    assert f"#print axioms {edge.lean_module}.{edge.theorem_name}" in prompt
+
+
+def test_agy_session_cancels_on_timeout_handles_budget_stop_and_cleans_save_dir():
+    import asyncio
+    import pytest
+    from google.antigravity import LocalAgentConfig
+    from google.antigravity.types import StopReason
+    from agent.agy_backend import AGYConfig, AntigravitySDKBackend
+    from agent.models import BugConfirmationResult
+
+    cancel_called = [False]
+    seen_save_dirs: list[Path] = []
+    mode = ["slow"]
+
+    class FakeResp:
+        def __init__(self, body: str = "", stop_reason=None, delay: float = 0.0) -> None:
+            self._body = body
+            self.stop_reason = stop_reason
+            self._delay = delay
+            self.usage_metadata = None
+
+        async def text(self) -> str:
+            if self._delay:
+                await asyncio.sleep(self._delay)
+            return self._body
+
+        async def cancel(self) -> None:
+            cancel_called[0] = True
+
+    class FakeAgent:
+        def __init__(self, cfg: LocalAgentConfig) -> None:
+            assert cfg.save_dir is not None
+            seen_save_dirs.append(Path(cfg.save_dir))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        async def chat(self, prompt: str):
+            if mode[0] == "slow":
+                return FakeResp(delay=2.0)
+            return FakeResp(body="", stop_reason=StopReason.MAX_MODEL_CALLS_EXCEEDED)
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[3]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    bug = BugConfirmationResult(True, task.top, "verilator", {"a": 1, "b": 2}, {"product": 1}, {"product": 0}, 0.1)
+
+    async def _run():
+        backend = AntigravitySDKBackend(AGYConfig(edge_timeout_s=0.05), agent_factory=FakeAgent)
+        async with backend.open_session(task, REPO_ROOT / "lean") as session:
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await session.propose_ir_chain(task, duv, ref)
+            assert cancel_called[0] is True
+
+            mode[0] = "budget"
+            with pytest.raises(RuntimeError, match="MAX_MODEL_CALLS_EXCEEDED"):
+                await session.propose_ir_chain(task, duv, ref)
+
+            patch_res, _ = await session.diagnose_and_patch(task, bug, "module m; endmodule")
+            assert patch_res is None
+
+    asyncio.run(_run())
+    assert seen_save_dirs
+    assert all(not p.exists() for p in seen_save_dirs)
+
+
+def test_prove_edges_parallel_enforces_timeout_handles_errors_and_rejects_empty_proof():
+    import asyncio
+    import subprocess
+    import tempfile
+    from unittest.mock import patch
+    from agent.llm_backend import TokenUsage
+    from agent.subagent_prover import prove_edges_parallel
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval")
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1", fingerprint="fp_empty")
+
+    class SlowSession:
+        async def prove_edge(self, *a):
+            await asyncio.sleep(1.5)
+            return "theorem t : True := trivial\n", TokenUsage()
+
+    class ErrorSession:
+        async def prove_edge(self, *a):
+            raise RuntimeError("HTTP 404 Model not found")
+
+    class EmptySession:
+        async def prove_edge(self, *a):
+            return "\n", TokenUsage()
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "lean"
+            ld.mkdir()
+            r_to, _ = await prove_edges_parallel(
+                task, {"DUV": duv, "IR1": ir1}, [edge], SlowSession(), ld, {}, timeout_s=0.05
+            )
+            assert r_to[0].status == "timeout"
+
+            r_err, _ = await prove_edges_parallel(
+                task, {"DUV": duv, "IR1": ir1}, [edge], ErrorSession(), ld, {}, timeout_s=5.0
+            )
+            assert r_err[0].status == "error"
+            assert "404" in r_err[0].error_message
+
+            cache = {}
+            ok_proc = subprocess.CompletedProcess(args=["lake"], returncode=0, stdout="", stderr="")
+            with patch("agent.subagent_prover._run_subprocess", return_value=ok_proc):
+                r_empty, _ = await prove_edges_parallel(
+                    task, {"DUV": duv, "IR1": ir1}, [edge], EmptySession(), ld, cache, timeout_s=5.0
+                )
+            assert r_empty[0].status == "error"
+            assert not cache
+
+    asyncio.run(_run())
+
+
+def test_render_markdown_labels_scripted_vs_live_backend():
+    from scripts.verify_phase2 import _render_markdown
+
+    base = {
+        "all_passed": True,
+        "total_wall_clock_s": 1.0,
+        "tasks": [],
+        "sby_baselines": [],
+        "no_ir_baselines": [],
+        "global_audit": {"passed": True, "theorem_count": 0, "proof_loc": 0},
+    }
+    md_scripted = _render_markdown({**base, "backend": "scripted"})
+    md_agy = _render_markdown({**base, "backend": "agy"})
+    assert "deterministic CI backend" in md_scripted
+    assert "deterministic CI backend" not in md_agy
+    assert "total LLM tokens" in md_agy
 
 
 def test_agy_cli_model_normalization_and_output_parsing():
@@ -320,17 +492,20 @@ def test_agy_cli_backend_persistent_planner_and_isolated_prover():
 
     u1, u2, u3, code = asyncio.run(_run())
     assert len(seen_cmds) == 3
-    # 1st call: planner propose (no --conversation yet, plan mode + sandbox)
+    # 1st call: planner propose (no --conversation yet, sandbox, prompt attached via --print=...)
     assert "gemini-4-neon-high" in seen_cmds[0]
-    assert "--mode" in seen_cmds[0] and "plan" in seen_cmds[0]
     assert "--sandbox" in seen_cmds[0]
+    assert "-p" not in seen_cmds[0]
+    assert seen_cmds[0][-1].startswith("--print=")
     assert "--conversation" not in seen_cmds[0]
     # 2nd call: planner revise reuses planner-conv-1
     assert "gemini-4-neon-high" in seen_cmds[1]
     assert "--conversation" in seen_cmds[1] and "planner-conv-1" in seen_cmds[1]
+    assert seen_cmds[1][-1].startswith("--print=")
     # 3rd call: isolated prover uses gemini-helium-high and NO --conversation
     assert "gemini-helium-high" in seen_cmds[2]
     assert "--conversation" not in seen_cmds[2]
+    assert seen_cmds[2][-1].startswith("--print=")
     assert u1.total == 18 and u2.total == 18 and u3.total == 18
     assert code == "theorem ok : True := trivial\n"
 

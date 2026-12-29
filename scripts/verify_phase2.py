@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -526,11 +527,22 @@ def run_no_ir_baseline(task: VerificationTask) -> dict:
 def _render_markdown(report: dict) -> str:
     p2_thms = sum(r["metrics"]["theorem_count"] for r in report["tasks"])
     p2_loc = sum(r["metrics"]["proof_loc"] for r in report["tasks"])
+    backend_name = report.get("backend", "scripted")
+    total_tokens = sum(
+        r["metrics"]["llm_input_tokens"]
+        + r["metrics"]["llm_output_tokens"]
+        + r["metrics"].get("llm_thought_tokens", 0)
+        for r in report["tasks"]
+    )
+    if backend_name == "scripted":
+        backend_note = " (deterministic CI backend reports `0` LLM tokens)"
+    else:
+        backend_note = f" (total LLM tokens: `{total_tokens}`)"
     lines = [
         "# Phase 2 Verification Report (Speculated IR Prover & Closed-Loop Repair)",
         "",
         f"- **Overall Status**: `{'PASS' if report['all_passed'] else 'FAIL'}`",
-        f"- **Backend**: `{report.get('backend', 'scripted')}` (deterministic CI backend reports `0` LLM tokens)",
+        f"- **Backend**: `{backend_name}`{backend_note}",
         f"- **Total Wall-Clock Time**: `{report['total_wall_clock_s']}s`",
         f"- **Phase 2 Proofs**: `{p2_thms}` theorems, `{p2_loc}` LoC (0 `sorry`/`admit`/custom axioms)",
         f"- **Full-Repo Lean Proof Audit**: `{'PASS' if report['global_audit']['passed'] else 'FAIL'}` "
@@ -660,6 +672,17 @@ def main() -> int:
             agy_bin=args.agy_bin,
         )
         if args.backend == "agy-sdk":
+            has_sdk_auth = bool(
+                args.vertex
+                or os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")
+                or os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE")
+            )
+            if not has_sdk_auth:
+                parser.error(
+                    "--backend agy-sdk requires GEMINI_API_KEY or --vertex "
+                    "(or use --backend agy / --backend agy-cli with `agy login`)."
+                )
             backend: AgentBackend = AntigravitySDKBackend(agy_cfg)
         elif args.backend == "agy-cli":
             backend = AntigravityCLIBackend(cli_cfg)

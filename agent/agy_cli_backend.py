@@ -149,7 +149,7 @@ class AGYCLIConfig:
     prover_model: str = DEFAULT_CLI_PROVER_MODEL
     effort: str = DEFAULT_CLI_EFFORT
     agy_bin: str = "agy"
-    mode: str = "plan"
+    mode: Optional[str] = None
     sandbox: bool = True
     edge_timeout_s: float = 120.0
     extra_args: Tuple[str, ...] = ()
@@ -162,18 +162,17 @@ def build_agy_cli_command(
     prompt: str,
     conversation_id: Optional[str] = None,
 ) -> List[str]:
-    """Construct the non-interactive `agy -p` command line."""
+    """Construct the non-interactive `agy --print=<prompt>` command line."""
     cmd: List[str] = [
         config.agy_bin,
-        "-p",
         "--output-format",
         "json",
         "--disable-slash-commands",
-        "--mode",
-        config.mode,
         "--model",
         normalize_cli_model(model, effort=config.effort),
     ]
+    if config.mode:
+        cmd.extend(["--mode", config.mode])
     if config.sandbox:
         cmd.append("--sandbox")
     if config.edge_timeout_s > 0:
@@ -182,7 +181,9 @@ def build_agy_cli_command(
         cmd.extend(["--conversation", conversation_id])
     if config.extra_args:
         cmd.extend(config.extra_args)
-    cmd.append(prompt)
+    # Attach prompt with `=` so `agy` never treats another flag as `-p`'s value
+    # and prompts beginning with `-` are never misparsed as flags.
+    cmd.append(f"--print={prompt}")
     return cmd
 
 
@@ -284,6 +285,8 @@ class _AGYCLISession:
         prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source)
         raw, usage = await self._invoke(model=self._config.planner_model, prompt=prompt, is_planner=True)
         patched = extract_code_block(raw, "")
+        if not patched.strip():
+            return None, usage
         model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
         return (task.rtl_files[0], patched, f"AGY CLI ({model_slug}) repair for {bug.trigger_inputs}"), usage
 

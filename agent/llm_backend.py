@@ -49,17 +49,27 @@ class TokenUsage:
 
 
 def extract_code_block(text: str, lang: str = "lean") -> str:
-    """Extract the first fenced code block (preferring `lang`), falling back to raw text."""
+    """Extract the final fenced code block (preferring `lang`), falling back to raw text.
+
+    Using the last matching block ensures multi-step agent turns (which may draft
+    broken code, run `check_lean_candidate`, and then emit a fixed block) return
+    the final verified code instead of an earlier draft. Returns `""` when `text`
+    is empty/whitespace so callers can detect empty responses explicitly.
+    """
+    if not text or not text.strip():
+        return ""
     if lang:
-        m = re.search(rf"```{re.escape(lang)}[ \t]*\r?\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
-        if m:
-            return m.group(1).strip() + "\n"
-    m = re.search(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)```", text, re.DOTALL)
-    if m:
-        return m.group(1).strip() + "\n"
+        matches = re.findall(rf"```{re.escape(lang)}[ \t]*\r?\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+        if matches:
+            return matches[-1].strip() + "\n"
+    matches = re.findall(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)```", text, re.DOTALL)
+    if matches:
+        return matches[-1].strip() + "\n"
     if "```" in text:
-        body = text.split("```", 1)[1]
-        return body.split("```", 1)[0].strip() + "\n"
+        parts = text.split("```")
+        if len(parts) >= 3:
+            return parts[-2].strip() + "\n"
+        return parts[1].strip() + "\n"
     return text.strip() + "\n"
 
 
@@ -142,9 +152,10 @@ def build_prove_edge_prompt(
         else ""
     )
     return (
-        f"Write a complete Lean 4 proof module `{edge.lean_module}` proving theorem "
-        f"`{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
-        f"with zero sorry/admit/custom axioms and ending with `#print axioms {edge.theorem_name}`.\n"
+        f"Write a complete Lean 4 proof module `{edge.lean_module}`.\n"
+        f"Wrap theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
+        f"inside `namespace {edge.lean_module}` ... `end {edge.lean_module}`, with zero sorry/admit/custom axioms, "
+        f"and end the file (after `end {edge.lean_module}`) with `#print axioms {edge.lean_module}.{edge.theorem_name}`.\n"
         f"{tool_hint}"
         f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
         f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"

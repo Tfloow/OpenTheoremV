@@ -37,7 +37,7 @@ from google.antigravity import (
     LocalAgentConfig,
     UsageMetadata,
 )
-from google.antigravity.types import BudgetConfig
+from google.antigravity.types import BudgetConfig, StopReason
 
 from agent.llm_backend import (
     AgentSession,
@@ -81,10 +81,11 @@ _PLANNER_SYSTEM_INSTRUCTIONS = (
 
 _PROVER_SYSTEM_INSTRUCTIONS = (
     "You are an isolated TheoremV Lean 4 Proving Subagent. Your sole job is to "
-    "prove the equivalence theorem `lhs ≡ rhs` in Lean 4 with zero `sorry`, "
-    "zero `admit`, and zero custom axioms, ending with `#print axioms <thm>`. "
-    "Use `check_lean_candidate` to test your Lean 4 proof and iterate on any "
-    "compiler or tactic errors before returning the final fenced ```lean``` module."
+    "prove the equivalence theorem `lhs ≡ rhs` inside the requested module namespace "
+    "in Lean 4 with zero `sorry`, zero `admit`, and zero custom axioms, ending with "
+    "`#print axioms <namespace>.<thm>`. Use `check_lean_candidate` to test your Lean 4 "
+    "proof and iterate on any compiler or tactic errors before returning the final "
+    "fenced ```lean``` module."
 )
 
 
@@ -169,6 +170,15 @@ def make_check_lean_candidate_tool(
                     "stdout": "",
                     "stderr": f"Lean check timed out after {timeout_s}s.",
                 })
+            except FileNotFoundError:
+                return json.dumps({
+                    "ok": False,
+                    "forbidden_hits": [],
+                    "audited_theorems": {},
+                    "disallowed_axioms": {},
+                    "stdout": "",
+                    "stderr": "Lean `lake` executable not found on PATH.",
+                })
 
             combined = f"{proc.stdout}\n{proc.stderr}"
             audited, disallowed = parse_axiom_audit(combined)
@@ -196,6 +206,7 @@ def build_local_agent_config(
     lean_dir: Path,
     max_model_calls: int,
     extra_tools: Optional[List[Callable[..., Any]]] = None,
+    save_dir: Optional[str] = None,
 ) -> LocalAgentConfig:
     """Build a read-only `LocalAgentConfig` scoped to the repository workspace."""
     workspace_root = str(lean_dir.parent.resolve())
@@ -210,6 +221,8 @@ def build_local_agent_config(
         "tools": list(extra_tools or []),
         "budget_config": BudgetConfig(max_model_calls=max_model_calls),
     }
+    if save_dir is not None:
+        kwargs["save_dir"] = save_dir
     if agy_config.api_key is not None:
         kwargs["api_key"] = agy_config.api_key
     if agy_config.vertex is not None:
@@ -239,15 +252,46 @@ class _AGYSession:
         self._agent_factory = agent_factory
         self._check_tool = check_tool
 
-    async def _chat(self, agent: Any, prompt: str, timeout_s: Optional[float] = None) -> Tuple[str, TokenUsage]:
-        async def _run() -> Tuple[str, TokenUsage]:
-            response = await agent.chat(prompt)
-            text = await response.text()
-            return text, usage_from_metadata(response.usage_metadata)
+    async def _chat(
+        self,
+        agent: Any,
+        prompt: str,
+        timeout_s: Optional[float] = None,
+        *,
+        allow_empty: bool = False,
+    ) -> Tuple[str, TokenUsage]:
+        response: Any = None
 
-        if timeout_s is not None:
-            return await asyncio.wait_for(_run(), timeout=timeout_s)
-        return await _run()
+        async def _cancel_inflight() -> None:
+            if response is not None and hasattr(response, "cancel"):
+                try:
+                    await asyncio.wait_for(response.cancel(), timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        try:
+            if timeout_s is not None:
+                response = await asyncio.wait_for(agent.chat(prompt), timeout=timeout_s)
+                text = await asyncio.wait_for(response.text(), timeout=timeout_s)
+            else:
+                response = await agent.chat(prompt)
+                text = await response.text()
+        except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+            await _cancel_inflight()
+            raise
+
+        usage = usage_from_metadata(getattr(response, "usage_metadata", None))
+        stop_reason = getattr(response, "stop_reason", None)
+        abnormal_stop = stop_reason is not None and stop_reason != StopReason.UNSPECIFIED
+        if not text.strip():
+            if allow_empty:
+                return "", usage
+            if abnormal_stop:
+                raise RuntimeError(
+                    f"Antigravity agent stopped with {stop_reason.value} and returned no text."
+                )
+            raise RuntimeError("Antigravity agent returned an empty response.")
+        return text, usage
 
     async def propose_ir_chain(
         self,
@@ -295,17 +339,19 @@ class _AGYSession:
         rhs: IRNode,
         edge: ProofEdge,
     ) -> Tuple[str, TokenUsage]:
-        prover_cfg = build_local_agent_config(
-            agy_config=self._config,
-            model=self._config.prover_model,
-            system_instructions=_PROVER_SYSTEM_INSTRUCTIONS,
-            lean_dir=self._lean_dir,
-            max_model_calls=self._config.max_prover_model_calls,
-            extra_tools=[self._check_tool],
-        )
         prompt = build_prove_edge_prompt(lhs, rhs, edge, mention_check_tool=True)
-        async with self._agent_factory(prover_cfg) as prover:
-            raw, usage = await self._chat(prover, prompt, timeout_s=self._config.edge_timeout_s)
+        with tempfile.TemporaryDirectory(prefix="theoremv_agy_prover_") as save_dir:
+            prover_cfg = build_local_agent_config(
+                agy_config=self._config,
+                model=self._config.prover_model,
+                system_instructions=_PROVER_SYSTEM_INSTRUCTIONS,
+                lean_dir=self._lean_dir,
+                max_model_calls=self._config.max_prover_model_calls,
+                extra_tools=[self._check_tool],
+                save_dir=save_dir,
+            )
+            async with self._agent_factory(prover_cfg) as prover:
+                raw, usage = await self._chat(prover, prompt, timeout_s=self._config.edge_timeout_s)
         return extract_code_block(raw, "lean"), usage
 
     async def diagnose_and_patch(
@@ -315,8 +361,15 @@ class _AGYSession:
         rtl_source: str,
     ) -> Tuple[Optional[Tuple[Path, str, str]], TokenUsage]:
         prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source)
-        raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
+        raw, usage = await self._chat(
+            self._planner,
+            prompt,
+            timeout_s=self._config.edge_timeout_s,
+            allow_empty=True,
+        )
         patched = extract_code_block(raw, "")
+        if not patched.strip():
+            return None, usage
         return (task.rtl_files[0], patched, f"AGY SDK ({self._config.planner_model}) repair for {bug.trigger_inputs}"), usage
 
 
@@ -342,19 +395,21 @@ class AntigravitySDKBackend:
             lean_dir=lean_dir,
             timeout_s=min(60.0, self.config.edge_timeout_s),
         )
-        planner_cfg = build_local_agent_config(
-            agy_config=self.config,
-            model=self.config.planner_model,
-            system_instructions=_PLANNER_SYSTEM_INSTRUCTIONS,
-            lean_dir=lean_dir,
-            max_model_calls=self.config.max_planner_model_calls,
-            extra_tools=[check_tool],
-        )
-        async with self._agent_factory(planner_cfg) as planner_agent:
-            yield _AGYSession(
-                config=self.config,
+        with tempfile.TemporaryDirectory(prefix="theoremv_agy_planner_") as save_dir:
+            planner_cfg = build_local_agent_config(
+                agy_config=self.config,
+                model=self.config.planner_model,
+                system_instructions=_PLANNER_SYSTEM_INSTRUCTIONS,
                 lean_dir=lean_dir,
-                planner_agent=planner_agent,
-                agent_factory=self._agent_factory,
-                check_tool=check_tool,
+                max_model_calls=self.config.max_planner_model_calls,
+                extra_tools=[check_tool],
+                save_dir=save_dir,
             )
+            async with self._agent_factory(planner_cfg) as planner_agent:
+                yield _AGYSession(
+                    config=self.config,
+                    lean_dir=lean_dir,
+                    planner_agent=planner_agent,
+                    agent_factory=self._agent_factory,
+                    check_tool=check_tool,
+                )

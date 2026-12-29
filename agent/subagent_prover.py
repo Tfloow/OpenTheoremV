@@ -123,7 +123,10 @@ async def _prove_single_edge(
     async with sem:
         t0 = time.perf_counter()
         try:
-            proof_code, usage = await session.prove_edge(task, lhs, rhs, edge)
+            proof_code, usage = await asyncio.wait_for(
+                session.prove_edge(task, lhs, rhs, edge),
+                timeout=timeout_s,
+            )
         except (TimeoutError, asyncio.TimeoutError) as exc:
             return (
                 EdgeProofResult(
@@ -133,6 +136,18 @@ async def _prove_single_edge(
                     lean_module=edge.lean_module,
                     elapsed_s=round(time.perf_counter() - t0, 3),
                     error_message=str(exc) or f"Prover timed out after {timeout_s}s",
+                ),
+                TokenUsage(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return (
+                EdgeProofResult(
+                    edge_key=edge.edge_key,
+                    status="error",
+                    theorem_name=edge.theorem_name,
+                    lean_module=edge.lean_module,
+                    elapsed_s=round(time.perf_counter() - t0, 3),
+                    error_message=f"{type(exc).__name__}: {exc}",
                 ),
                 TokenUsage(),
             )
@@ -226,7 +241,7 @@ async def _prove_single_edge(
         combined_audit = f"{audit_res.stdout}\n{audit_res.stderr}"
         audited, disallowed = parse_axiom_audit(combined_audit)
         thm_count = count_theorems(proof_code)
-        if audit_res.returncode != 0 or disallowed or len(audited) < thm_count:
+        if audit_res.returncode != 0 or disallowed or thm_count == 0 or len(audited) < thm_count:
             return (
                 EdgeProofResult(
                     edge_key=edge.edge_key,

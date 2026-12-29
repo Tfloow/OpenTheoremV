@@ -44,7 +44,9 @@ uv run python scripts/verify_phase2.py --backend scripted
 uv run python scripts/verify_phase2.py --backend agy
 
 # Or select a specific Antigravity backend explicitly:
-uv run python scripts/verify_phase2.py --backend agy-sdk
+#   agy-sdk requires GEMINI_API_KEY (or --vertex / GOOGLE_GENAI_USE_VERTEXAI)
+#   agy-cli uses your existing `agy login` session (no API key required)
+GEMINI_API_KEY=... uv run python scripts/verify_phase2.py --backend agy-sdk
 uv run python scripts/verify_phase2.py --backend agy-cli
 ```
 
