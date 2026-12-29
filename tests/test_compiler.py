@@ -51,3 +51,49 @@ def test_vhdl_frontend_elaboration():
     assert "namespace Mac_vhdl" in lean_src
     assert "def outputs" in lean_src
     assert "def step" in lean_src
+
+
+def test_aldff_cell_emission():
+    """Verify `$aldff` (asynchronous load DFF) emits valid Lean next-state logic."""
+    raw = {
+        "modules": {
+            "aldff_mod": {
+                "ports": {
+                    "clk": {"direction": "input", "bits": [2]},
+                    "aload": {"direction": "input", "bits": [3]},
+                    "ad": {"direction": "input", "bits": [4, 5, 6, 7]},
+                    "d": {"direction": "input", "bits": [8, 9, 10, 11]},
+                    "q": {"direction": "output", "bits": [12, 13, 14, 15]},
+                },
+                "cells": {
+                    "$aldff_0": {
+                        "type": "$aldff",
+                        "parameters": {
+                            "WIDTH": "00000000000000000000000000000100",
+                            "CLK_POLARITY": "1",
+                            "ALOAD_POLARITY": "1",
+                        },
+                        "port_directions": {
+                            "CLK": "input",
+                            "ALOAD": "input",
+                            "AD": "input",
+                            "D": "input",
+                            "Q": "output",
+                        },
+                        "connections": {
+                            "CLK": [2],
+                            "ALOAD": [3],
+                            "AD": [4, 5, 6, 7],
+                            "D": [8, 9, 10, 11],
+                            "Q": [12, 13, 14, 15],
+                        },
+                    }
+                },
+                "netnames": {},
+            }
+        }
+    }
+    design = parse_yosys_json(raw, top="aldff_mod")
+    lean_src = emit_design_lean(design, "TheoremV.Test.AldffMod")
+    assert "namespace Aldff_mod" in lean_src
+    assert "(if (inp.aload) == 1#1 then (inp.ad) else (inp.d))" in lean_src

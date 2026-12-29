@@ -1,4 +1,14 @@
-"""Emit executable, hierarchy-preserving Lean 4 state machines from analyzed Yosys designs."""
+"""Emit executable, hierarchy-preserving Lean 4 state machines from analyzed Yosys designs.
+
+Divergences from `paper.pdf` (tracked in `AGENTS.md`):
+- Emits dedicated per-output `out_<port>` functions alongside `outputs` (instead of Fig. 4's
+  `add.outputs { ... }.y`) to avoid evaluating sibling output cones while preserving the exact
+  Fig. 4(c) zeroed-unused-input semantics.
+- Single-phase synchronous stepping only (two-phase rising/falling-edge clocking from Section IV-D
+  and `$mem_v2` memory cell lowering are deferred to Phases 3-4).
+- Asynchronous reset/load DFFs (`$adff`, `$adffe`, `$aldff`, `$_ADFF_*`) are modeled synchronously
+  on the `step` transition boundary.
+"""
 
 from __future__ import annotations
 
@@ -397,6 +407,12 @@ class ModuleEmitter:
                 f"(if ({srst_expr}) == {srst_pol} then BitVec.ofNat {w} {srst_val} else ({d_expr})) "
                 f"else {st_cur})"
             )
+
+        if t == "$aldff":
+            aload_expr = self._bits_to_expr(cell.connections["ALOAD"])
+            aload_pol = "1#1" if cell.param_bool("ALOAD_POLARITY", True) else "0#1"
+            ad_expr = self._bits_to_expr(cell.connections["AD"])
+            return f"(if ({aload_expr}) == {aload_pol} then ({ad_expr}) else ({d_expr}))"
 
         if t == "$adff":
             arst_expr = self._bits_to_expr(cell.connections["ARST"])

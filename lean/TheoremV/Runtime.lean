@@ -4,6 +4,10 @@
 Core word-level `BitVec` primitives matching Yosys RTLIL cell semantics.
 All helpers are marked `@[inline, simp]` / `abbrev` so `bv_decide`, `simp`,
 and native Lean `#eval` / compiled differential simulation all work seamlessly.
+
+Divergence from `paper.pdf` (tracked in `AGENTS.md`):
+- Uses Lean `v4.29.0` core (`BitVec` + `bv_decide`) in Phases 0-1; cached Mathlib is deferred
+  to Phases 2-3 to keep incremental builds fast.
 -/
 
 namespace TheoremV.RTL
@@ -195,5 +199,21 @@ def yosysGe (aS bS : Bool) (yw : Nat) {aw bw : Nat} (a : BitVec aw) (b : BitVec 
 @[inline, simp]
 def yosysMux {w : Nat} (a b : BitVec w) (s : BitVec 1) : BitVec w :=
   if s == 1#1 then b else a
+
+-- Memory arrays (functional word-level array model for RTL register files / SRAMs)
+abbrev MemArray (addrW dataW : Nat) := BitVec addrW → BitVec dataW
+
+@[inline, simp]
+def memInit (addrW dataW : Nat) (val : BitVec dataW := 0#dataW) : MemArray addrW dataW :=
+  fun _ => val
+
+@[inline, simp]
+def memRead {addrW dataW : Nat} (m : MemArray addrW dataW) (addr : BitVec addrW) : BitVec dataW :=
+  m addr
+
+@[inline, simp]
+def memWrite {addrW dataW : Nat} (m : MemArray addrW dataW) (addr : BitVec addrW)
+    (data : BitVec dataW) : MemArray addrW dataW :=
+  fun a => if a == addr then data else m a
 
 end TheoremV.RTL

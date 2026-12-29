@@ -1,4 +1,9 @@
-"""Multi-HDL frontend: Verilog/SystemVerilog (Yosys) and VHDL (GHDL -> Yosys)."""
+"""Multi-HDL frontend: Verilog/SystemVerilog (Yosys) and VHDL (GHDL -> Yosys).
+
+Divergence from `paper.pdf` (tracked in `AGENTS.md`):
+- Adds VHDL-2008 support via `ghdl --synth --out=verilog` into the same Yosys RTLIL pipeline
+  (`paper.pdf` targets Verilog/SystemVerilog only).
+"""
 
 from __future__ import annotations
 
