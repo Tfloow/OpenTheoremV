@@ -1,0 +1,280 @@
+"""Reusable Lean 4 proof trust-base auditor for TheoremV.
+
+Single owner for enforcing AGENTS.md Contract #2:
+- Zero `sorry`, zero `admit`, zero custom `axiom` declarations in Lean sources.
+- Every proof file declaring `theorem` or `lemma` under `lean/TheoremV/` is
+  kernel-checked via `lake build` + `lake env lean` (`#print axioms`), allowing
+  only Lean standard axioms (`propext`, `Classical.choice`, `Quot.sound`) and
+  kernel-verified `bv_decide`/LRAT axioms.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ALLOWED_STD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+LRAT_AXIOM_RE = re.compile(r"^.*\._native\.bv_decide\.ax_\d+_\d+$")
+AXIOM_BLOCK_RE = re.compile(
+    r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]",
+    re.MULTILINE | re.DOTALL,
+)
+FORBIDDEN_TOKEN_RE = re.compile(r"\b(sorry|admit|axiom)\b")
+THEOREM_DECL_RE = re.compile(r"^\s*(?:private\s+|protected\s+)?(theorem|lemma)\s+", re.MULTILINE)
+
+
+def lean_env() -> dict:
+    """Return environment with `~/.elan/bin` prepended to `PATH`."""
+    env = os.environ.copy()
+    elan_bin = str(Path.home() / ".elan" / "bin")
+    env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
+    return env
+
+
+def has_lake() -> bool:
+    """Return True if `lake` is available on PATH (including `~/.elan/bin`)."""
+    return shutil.which("lake", path=lean_env().get("PATH", "")) is not None
+
+
+def is_allowed_axiom(ax: str) -> bool:
+    """Return True iff `ax` is a standard Lean axiom or a kernel-checked bv_decide LRAT axiom."""
+    return ax in ALLOWED_STD_AXIOMS or bool(LRAT_AXIOM_RE.match(ax))
+
+
+def strip_lean_comments(text: str) -> str:
+    """Strip Lean `--` line comments, nested `/- ... -/` block comments, and string literals.
+
+    Preserves newline positions so line numbers remain exact for diagnostics.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_string = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+            elif ch == '"':
+                in_string = False
+                out.append(" ")
+                i += 1
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "-":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(" ")
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def scan_forbidden_tokens(lean_src_dir: Path, repo_root: Optional[Path] = None) -> List[str]:
+    """Scan all `.lean` files under `lean_src_dir` for `sorry`, `admit`, or `axiom`."""
+    hits: List[str] = []
+    root = repo_root or lean_src_dir.parent
+    for lean_file in sorted(lean_src_dir.rglob("*.lean")):
+        raw = lean_file.read_text(encoding="utf-8")
+        cleaned = strip_lean_comments(raw)
+        raw_lines = raw.splitlines()
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            m = FORBIDDEN_TOKEN_RE.search(line)
+            if m:
+                rel = lean_file.relative_to(root) if lean_file.is_relative_to(root) else lean_file
+                orig = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else line.strip()
+                hits.append(
+                    f"{rel}:{lineno}: forbidden token '{m.group(1)}' in `{orig}` "
+                    f"(use kernel-checked proofs only; see verification/proof_audit.py)"
+                )
+    return hits
+
+
+def count_theorems(lean_text: str) -> int:
+    """Count `theorem` and `lemma` declarations in comment-stripped Lean source."""
+    return len(THEOREM_DECL_RE.findall(strip_lean_comments(lean_text)))
+
+
+def parse_axiom_audit(output: str) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """Parse `#print axioms` output into `(audited_theorems, disallowed_axioms)`."""
+    audited_theorems: Dict[str, List[str]] = {}
+    disallowed_axioms: Dict[str, List[str]] = {}
+    for m in AXIOM_BLOCK_RE.finditer(output):
+        thm = m.group(1).strip()
+        axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
+        audited_theorems[thm] = axs
+        bad = [a for a in axs if not is_allowed_axiom(a)]
+        if bad:
+            disallowed_axioms[thm] = bad
+    return audited_theorems, disallowed_axioms
+
+
+def discover_proof_files(lean_src_dir: Path) -> List[Path]:
+    """Find every non-generated `.lean` file under `lean_src_dir` declaring >= 1 theorem/lemma."""
+    proof_files: List[Path] = []
+    for lean_file in sorted(lean_src_dir.rglob("*.lean")):
+        if "Generated" in lean_file.relative_to(lean_src_dir).parts:
+            continue
+        if count_theorems(lean_file.read_text(encoding="utf-8")) > 0:
+            proof_files.append(lean_file)
+    return proof_files
+
+
+def _lean_module_name(lean_dir: Path, lean_file: Path) -> str:
+    rel = lean_file.relative_to(lean_dir).with_suffix("")
+    return ".".join(rel.parts)
+
+
+def audit_all_proofs(
+    lean_dir: Path,
+    repo_root: Optional[Path] = None,
+    build_time_gate_s: float = 15.0,
+) -> dict:
+    """Audit all proof files under `lean_dir / 'TheoremV'` via `lake build` + `#print axioms`."""
+    env = lean_env()
+    src_dir = lean_dir / "TheoremV"
+    forbidden_hits = scan_forbidden_tokens(src_dir, repo_root=repo_root or lean_dir.parent)
+    proof_files = discover_proof_files(src_dir)
+
+    audited_theorems: Dict[str, List[str]] = {}
+    disallowed_axioms: Dict[str, List[str]] = {}
+    file_reports: List[dict] = []
+    total_build_s = 0.0
+    total_proof_loc = 0
+    total_theorem_count = 0
+    all_builds_ok = True
+    all_audits_ok = True
+    stdout_chunks: List[str] = []
+    stderr_chunks: List[str] = []
+
+    for pf in proof_files:
+        mod_name = _lean_module_name(lean_dir, pf)
+        rel_path = str(pf.relative_to(lean_dir))
+        text = pf.read_text(encoding="utf-8")
+        loc = sum(1 for line in text.splitlines() if line.strip())
+        thm_count = count_theorems(text)
+        total_proof_loc += loc
+        total_theorem_count += thm_count
+
+        t0 = time.perf_counter()
+        build_res = subprocess.run(
+            ["lake", "build", mod_name],
+            cwd=lean_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        build_s = round(time.perf_counter() - t0, 3)
+        total_build_s += build_s
+
+        # Always run `lake env lean` directly so `#print axioms` is emitted deterministically
+        # even when `.olean` build artifacts are already cached.
+        audit_res = subprocess.run(
+            ["lake", "env", "lean", rel_path],
+            cwd=lean_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+        combined = f"{audit_res.stdout}\n{audit_res.stderr}"
+        file_audited, file_disallowed = parse_axiom_audit(combined)
+        audited_theorems.update(file_audited)
+        disallowed_axioms.update(file_disallowed)
+
+        if build_res.returncode != 0:
+            all_builds_ok = False
+        if audit_res.returncode != 0 or len(file_audited) < thm_count:
+            all_audits_ok = False
+
+        if audit_res.stdout.strip():
+            stdout_chunks.append(audit_res.stdout.strip())
+        if audit_res.stderr.strip():
+            stderr_chunks.append(audit_res.stderr.strip())
+
+        file_reports.append({
+            "file": rel_path,
+            "module": mod_name,
+            "build_returncode": build_res.returncode,
+            "audit_returncode": audit_res.returncode,
+            "lake_build_s": build_s,
+            "proof_loc": loc,
+            "theorem_count": thm_count,
+            "audited_count": len(file_audited),
+            "disallowed_axioms": file_disallowed,
+        })
+
+    total_build_s = round(total_build_s, 3)
+    ok = (
+        len(proof_files) > 0
+        and all_builds_ok
+        and all_audits_ok
+        and total_build_s < build_time_gate_s
+        and len(audited_theorems) >= total_theorem_count
+        and total_theorem_count > 0
+        and not disallowed_axioms
+        and not forbidden_hits
+    )
+    return {
+        "passed": ok,
+        "returncode": 0 if all_builds_ok else 1,
+        "audit_returncode": 0 if all_audits_ok else 1,
+        "lake_build_s": total_build_s,
+        "build_time_gate_s": build_time_gate_s,
+        "proof_files": file_reports,
+        "proof_loc": total_proof_loc,
+        "theorem_count": total_theorem_count,
+        "audited_theorems": audited_theorems,
+        "disallowed_axioms": disallowed_axioms,
+        "forbidden_source_hits": forbidden_hits,
+        "stdout": "\n".join(stdout_chunks),
+        "stderr": "\n".join(stderr_chunks),
+    }

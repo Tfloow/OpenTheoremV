@@ -4,9 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
-import re
-import subprocess
 import sys
 import time
 from dataclasses import asdict
@@ -16,95 +13,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from verification.diff_validator import validate_rtl_against_lean  # noqa: E402
-
-ALLOWED_STD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-LRAT_AXIOM_RE = re.compile(r"^.*\._native\.bv_decide\.ax_\d+_\d+$")
-AXIOM_BLOCK_RE = re.compile(
-    r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]",
-    re.MULTILINE | re.DOTALL,
-)
-FORBIDDEN_TOKEN_RE = re.compile(r"\b(sorry|admit|axiom)\b")
-THEOREM_DECL_RE = re.compile(r"^\s*(theorem|lemma)\s+", re.MULTILINE)
-
-
-def _is_allowed_axiom(ax: str) -> bool:
-    return ax in ALLOWED_STD_AXIOMS or bool(LRAT_AXIOM_RE.match(ax))
-
-
-def _scan_lean_sources_for_forbidden(lean_src_dir: Path) -> list[str]:
-    hits: list[str] = []
-    for lean_file in sorted(lean_src_dir.rglob("*.lean")):
-        for lineno, line in enumerate(lean_file.read_text(encoding="utf-8").splitlines(), start=1):
-            code = line.split("--", 1)[0]
-            if FORBIDDEN_TOKEN_RE.search(code):
-                hits.append(f"{lean_file.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
-    return hits
+from verification.proof_audit import audit_all_proofs  # noqa: E402
 
 
 def check_phase0() -> dict:
-    env = os.environ.copy()
-    env["PATH"] = f"{Path.home() / '.elan' / 'bin'}:{env.get('PATH', '')}"
-    lean_dir = REPO_ROOT / "lean"
-
-    t0 = time.perf_counter()
-    build_res = subprocess.run(
-        ["lake", "build", "TheoremV.SmokeTest"],
-        cwd=lean_dir,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    lake_build_s = round(time.perf_counter() - t0, 3)
-
-    # Always run `lake env lean` directly on SmokeTest.lean so `#print axioms` is emitted
-    # deterministically even when `.olean` build artifacts are already cached.
-    audit_res = subprocess.run(
-        ["lake", "env", "lean", "TheoremV/SmokeTest.lean"],
-        cwd=lean_dir,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-
-    combined = f"{audit_res.stdout}\n{audit_res.stderr}"
-    audited_theorems: dict[str, list[str]] = {}
-    disallowed_axioms: dict[str, list[str]] = {}
-    for m in AXIOM_BLOCK_RE.finditer(combined):
-        thm = m.group(1).strip()
-        axs = [a.strip() for a in m.group(2).split(",") if a.strip()]
-        audited_theorems[thm] = axs
-        bad = [a for a in axs if not _is_allowed_axiom(a)]
-        if bad:
-            disallowed_axioms[thm] = bad
-
-    forbidden_hits = _scan_lean_sources_for_forbidden(lean_dir / "TheoremV")
-    smoke_text = (lean_dir / "TheoremV" / "SmokeTest.lean").read_text(encoding="utf-8")
-    proof_loc = sum(1 for line in smoke_text.splitlines() if line.strip())
-    theorem_count = len(THEOREM_DECL_RE.findall(smoke_text))
-
-    ok = (
-        build_res.returncode == 0
-        and audit_res.returncode == 0
-        and lake_build_s < 15.0
-        and len(audited_theorems) >= theorem_count
-        and theorem_count > 0
-        and not disallowed_axioms
-        and not forbidden_hits
-    )
-    return {
-        "passed": ok,
-        "returncode": build_res.returncode,
-        "audit_returncode": audit_res.returncode,
-        "lake_build_s": lake_build_s,
-        "build_time_gate_s": 15.0,
-        "proof_loc": proof_loc,
-        "theorem_count": theorem_count,
-        "audited_theorems": audited_theorems,
-        "disallowed_axioms": disallowed_axioms,
-        "forbidden_source_hits": forbidden_hits,
-        "stdout": audit_res.stdout.strip(),
-        "stderr": audit_res.stderr.strip(),
-    }
+    return audit_all_proofs(REPO_ROOT / "lean", repo_root=REPO_ROOT, build_time_gate_s=15.0)
 
 
 def _render_markdown_report(report: dict) -> str:
