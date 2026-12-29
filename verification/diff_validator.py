@@ -1,4 +1,9 @@
-"""End-to-end differential validator: compiled Lean 4 FSM vs. cocotb (Verilator / GHDL)."""
+"""End-to-end differential validator: compiled Lean 4 FSM vs. cocotb (Verilator / GHDL).
+
+Divergence from `paper.pdf` (tracked in `AGENTS.md`):
+- Uses Python + cocotb (Verilator for Verilog/SV, GHDL for VHDL) for translator soundness
+  validation in addition to native Verilog/C++ flows.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +35,8 @@ class ValidationResult:
     hdl_kind: str
     simulator: str
     num_cycles: int
+    warmup_cycles: int
+    total_cycles: int
     mismatches: int
     first_mismatch: Optional[dict]
     modules_preserved: List[str]
@@ -211,10 +218,12 @@ def validate_rtl_against_lean(
             f"Lean build failed for {out_lean}:\nSTDOUT:\n{build_res.stdout}\nSTDERR:\n{build_res.stderr}"
         )
 
-    # 3. Generate stimulus vectors
+    # 3. Generate stimulus vectors (add warmup cycles so >= num_cycles post-reset cycles are compared)
+    warmup_cycles = 2 if reset_port is not None else 0
+    total_cycles = num_cycles + warmup_cycles
     vectors = generate_vectors(
         input_widths=input_ports,
-        num_cycles=num_cycles,
+        num_cycles=total_cycles,
         reset_port=reset_port,
         reset_active_high=reset_active_high,
         seed=seed,
@@ -268,6 +277,7 @@ def validate_rtl_against_lean(
                 "input_ports": [p for p, _ in input_ports],
                 "output_ports": [p for p, _ in output_ports],
                 "clock_port": clock_port,
+                "warmup_cycles": warmup_cycles,
                 "vectors": vectors,
             }),
             encoding="utf-8",
@@ -324,14 +334,16 @@ def validate_rtl_against_lean(
         raise RuntimeError(f"Cycle count mismatch: Lean={len(lean_rows)} vs {sim_name}={len(sim_rows)}")
 
     mismatches = 0
+    compared_cycles = 0
     first_mismatch: Optional[dict] = None
     out_names = [p for p, _ in output_ports]
     in_names = [p for p, _ in input_ports]
 
     for cycle, (lrow, srow) in enumerate(zip(lean_rows, sim_rows)):
-        # Skip cycles during initial reset if uninitialized RTL state hasn't settled yet
-        if reset_port is not None and cycle < 2:
+        # Skip initial reset warmup cycles before uninitialized RTL state has settled
+        if cycle < warmup_cycles:
             continue
+        compared_cycles += 1
         if lrow != srow:
             mismatches += 1
             if first_mismatch is None:
@@ -342,11 +354,16 @@ def validate_rtl_against_lean(
                     "sim_outputs": dict(zip(out_names, srow)),
                 }
 
+    if compared_cycles != num_cycles:
+        raise RuntimeError(f"Expected {num_cycles} compared post-reset cycles, got {compared_cycles}")
+
     return ValidationResult(
         top=top,
         hdl_kind=hdl_kind,
         simulator=sim_name,
-        num_cycles=num_cycles,
+        num_cycles=compared_cycles,
+        warmup_cycles=warmup_cycles,
+        total_cycles=total_cycles,
         mismatches=mismatches,
         first_mismatch=first_mismatch,
         modules_preserved=mod_order,

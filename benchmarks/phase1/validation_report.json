@@ -1,8 +1,34 @@
 {
+  "proof_status": "PASS",
+  "active_wall_clock_s": 66.096,
+  "ir_iterations": 0,
+  "llm_tokens": 0,
   "phase0": {
     "passed": true,
     "returncode": 0,
-    "stdout": "\u2139 [3/3] Replayed TheoremV.SmokeTest\ninfo: TheoremV/SmokeTest.lean:26:0: 'TheoremV.SmokeTest.add32_comm' depends on axioms: [propext]\ninfo: TheoremV/SmokeTest.lean:27:0: 'TheoremV.SmokeTest.and_or_add_identity' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n and_or_add_identity._native.bv_decide.ax_1_5]\ninfo: TheoremV/SmokeTest.lean:28:0: 'TheoremV.SmokeTest.mux_xor_cancel' depends on axioms: [propext, Quot.sound]\nBuild completed successfully (3 jobs).",
+    "audit_returncode": 0,
+    "lake_build_s": 0.31,
+    "build_time_gate_s": 15.0,
+    "proof_loc": 23,
+    "theorem_count": 3,
+    "audited_theorems": {
+      "TheoremV.SmokeTest.add32_comm": [
+        "propext"
+      ],
+      "TheoremV.SmokeTest.and_or_add_identity": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "and_or_add_identity._native.bv_decide.ax_1_5"
+      ],
+      "TheoremV.SmokeTest.mux_xor_cancel": [
+        "propext",
+        "Quot.sound"
+      ]
+    },
+    "disallowed_axioms": {},
+    "forbidden_source_hits": [],
+    "stdout": "'TheoremV.SmokeTest.add32_comm' depends on axioms: [propext]\n'TheoremV.SmokeTest.and_or_add_identity' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n and_or_add_identity._native.bv_decide.ax_1_5]\n'TheoremV.SmokeTest.mux_xor_cancel' depends on axioms: [propext, Quot.sound]",
     "stderr": ""
   },
   "phase1": [
@@ -11,15 +37,17 @@
       "hdl_kind": "Verilog",
       "simulator": "verilator",
       "num_cycles": 10000,
+      "warmup_cycles": 0,
+      "total_cycles": 10000,
       "mismatches": 0,
       "first_mismatch": null,
       "modules_preserved": [
         "alu32"
       ],
-      "compile_s": 0.06,
-      "lean_build_s": 3.464,
-      "lean_exec_s": 1.186,
-      "sim_exec_s": 18.866,
+      "compile_s": 0.079,
+      "lean_build_s": 2.674,
+      "lean_exec_s": 1.42,
+      "sim_exec_s": 15.791,
       "lean_file": "lean/TheoremV/Generated/Alu32.lean"
     },
     {
@@ -27,15 +55,17 @@
       "hdl_kind": "SystemVerilog",
       "simulator": "verilator",
       "num_cycles": 10000,
+      "warmup_cycles": 2,
+      "total_cycles": 10002,
       "mismatches": 0,
       "first_mismatch": null,
       "modules_preserved": [
         "acc_fsm"
       ],
-      "compile_s": 0.027,
-      "lean_build_s": 1.706,
-      "lean_exec_s": 1.584,
-      "sim_exec_s": 17.627,
+      "compile_s": 0.043,
+      "lean_build_s": 2.061,
+      "lean_exec_s": 1.109,
+      "sim_exec_s": 15.747,
       "lean_file": "lean/TheoremV/Generated/Acc_fsm.lean"
     },
     {
@@ -43,16 +73,18 @@
       "hdl_kind": "Verilog",
       "simulator": "verilator",
       "num_cycles": 10000,
+      "warmup_cycles": 2,
+      "total_cycles": 10002,
       "mismatches": 0,
       "first_mismatch": null,
       "modules_preserved": [
         "const_adder",
         "false_loop_hier"
       ],
-      "compile_s": 0.036,
-      "lean_build_s": 2.138,
-      "lean_exec_s": 1.35,
-      "sim_exec_s": 18.506,
+      "compile_s": 0.029,
+      "lean_build_s": 1.74,
+      "lean_exec_s": 0.929,
+      "sim_exec_s": 14.18,
       "lean_file": "lean/TheoremV/Generated/False_loop_hier.lean"
     },
     {
@@ -60,15 +92,17 @@
       "hdl_kind": "VHDL",
       "simulator": "ghdl",
       "num_cycles": 10000,
+      "warmup_cycles": 2,
+      "total_cycles": 10002,
       "mismatches": 0,
       "first_mismatch": null,
       "modules_preserved": [
         "mac_vhdl"
       ],
-      "compile_s": 0.127,
-      "lean_build_s": 1.575,
-      "lean_exec_s": 1.043,
-      "sim_exec_s": 3.308,
+      "compile_s": 0.094,
+      "lean_build_s": 1.441,
+      "lean_exec_s": 0.922,
+      "sim_exec_s": 3.514,
       "lean_file": "lean/TheoremV/Generated/Mac_vhdl.lean"
     }
   ],
