@@ -250,6 +250,146 @@ def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
     assert good["disallowed_axioms"] == {}
 
 
+def test_agy_cli_model_normalization_and_output_parsing():
+    import json
+    from agent.agy_cli_backend import normalize_cli_model, parse_agy_cli_output
+
+    assert normalize_cli_model("gemini-4-neon") == "gemini-4-neon-high"
+    assert normalize_cli_model("gemini-helium", effort="medium") == "gemini-helium-medium"
+    assert normalize_cli_model("gemini-4-neon-xhigh") == "gemini-4-neon-xhigh"
+    assert normalize_cli_model("gemini-pro-orchestrator-neon") == "gemini-pro-orchestrator-neon"
+
+    json_payload = json.dumps({
+        "conversation_id": "conv-abc",
+        "response": "```lean\ntheorem ok : True := trivial\n```",
+        "usage": {
+            "input_tokens": 50,
+            "output_tokens": 20,
+            "thinking_tokens": 15,
+            "cache_read_tokens": 10,
+        },
+    })
+    text, cid, usage = parse_agy_cli_output(json_payload)
+    assert cid == "conv-abc"
+    assert "theorem ok" in text
+    assert usage.input_tokens == 50 and usage.output_tokens == 20
+    assert usage.thought_tokens == 15 and usage.cached_tokens == 10
+    assert usage.total == 85
+
+    ndjson_payload = (
+        '{"event":"init","conversation_id":"conv-nd"}\n'
+        '{"event":"result","result":{"conversation_id":"conv-nd","response":"hello","usage":{"input_tokens":7,"output_tokens":3,"thinking_tokens":2,"cache_read_tokens":1}}}\n'
+    )
+    text2, cid2, usage2 = parse_agy_cli_output(ndjson_payload)
+    assert text2 == "hello" and cid2 == "conv-nd" and usage2.total == 12
+
+
+def test_agy_cli_backend_persistent_planner_and_isolated_prover():
+    import asyncio
+    import json
+    from agent.agy_cli_backend import AGYCLIConfig, AntigravityCLIBackend
+
+    seen_cmds: list[list[str]] = []
+
+    async def fake_runner(cmd: list[str], cwd: Path, timeout_s: float):
+        seen_cmds.append(cmd)
+        is_prover = "gemini-helium-high" in cmd
+        return (
+            0,
+            json.dumps({
+                "conversation_id": "prover-conv" if is_prover else "planner-conv-1",
+                "response": "```lean\ntheorem ok : True := trivial\n```",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 3, "cache_read_tokens": 2},
+            }),
+            "",
+        )
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    backend = AntigravityCLIBackend(AGYCLIConfig(), runner=fake_runner)
+
+    async def _run():
+        async with backend.open_session(task, REPO_ROOT / "lean") as session:
+            irs, u1 = await session.propose_ir_chain(task, duv, ref)
+            chain = [duv, *irs, ref]
+            edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+            _, u2 = await session.revise_ir(task, chain, edge, "mismatch")
+            code, u3 = await session.prove_edge(task, duv, irs[0], edge)
+            return u1, u2, u3, code
+
+    u1, u2, u3, code = asyncio.run(_run())
+    assert len(seen_cmds) == 3
+    # 1st call: planner propose (no --conversation yet, plan mode + sandbox)
+    assert "gemini-4-neon-high" in seen_cmds[0]
+    assert "--mode" in seen_cmds[0] and "plan" in seen_cmds[0]
+    assert "--sandbox" in seen_cmds[0]
+    assert "--conversation" not in seen_cmds[0]
+    # 2nd call: planner revise reuses planner-conv-1
+    assert "gemini-4-neon-high" in seen_cmds[1]
+    assert "--conversation" in seen_cmds[1] and "planner-conv-1" in seen_cmds[1]
+    # 3rd call: isolated prover uses gemini-helium-high and NO --conversation
+    assert "gemini-helium-high" in seen_cmds[2]
+    assert "--conversation" not in seen_cmds[2]
+    assert u1.total == 18 and u2.total == 18 and u3.total == 18
+    assert code == "theorem ok : True := trivial\n"
+
+
+def test_fallback_backend_switches_from_sdk_to_cli_on_open_and_call_errors():
+    import asyncio
+    import json
+    from contextlib import asynccontextmanager
+    from agent.agy_cli_backend import AGYCLIConfig, AntigravityCLIBackend
+    from agent.llm_backend import FallbackAgentBackend
+
+    cli_calls: list[list[str]] = []
+
+    async def fake_cli_runner(cmd: list[str], cwd: Path, timeout_s: float):
+        cli_calls.append(cmd)
+        return (
+            0,
+            json.dumps({
+                "conversation_id": "cli-fb-1",
+                "response": "```lean\ntheorem ok : True := trivial\n```",
+                "usage": {"input_tokens": 4, "output_tokens": 2, "thinking_tokens": 1, "cache_read_tokens": 0},
+            }),
+            "",
+        )
+
+    class FailingOpenBackend:
+        @asynccontextmanager
+        async def open_session(self, task, lean_dir):
+            raise RuntimeError("Missing GEMINI_API_KEY")
+            yield  # pragma: no cover
+
+    class FailingCallSession:
+        async def propose_ir_chain(self, task, duv_node, ref_node):
+            raise RuntimeError("SDK auth error")
+
+    class FailingCallBackend:
+        @asynccontextmanager
+        async def open_session(self, task, lean_dir):
+            yield FailingCallSession()
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    cli_backend = AntigravityCLIBackend(AGYCLIConfig(), runner=fake_cli_runner)
+
+    async def _exercise(primary):
+        fb = FallbackAgentBackend(primary=primary, fallback=cli_backend)
+        async with fb.open_session(task, REPO_ROOT / "lean") as session:
+            irs, usage = await session.propose_ir_chain(task, duv, ref)
+            return session.using_fallback, irs, usage
+
+    used_fb1, irs1, u1 = asyncio.run(_exercise(FailingOpenBackend()))
+    assert used_fb1 is True and len(irs1) == 1 and u1.total == 7
+
+    used_fb2, irs2, u2 = asyncio.run(_exercise(FailingCallBackend()))
+    assert used_fb2 is True and len(irs2) == 1 and u2.total == 7
+    assert len(cli_calls) == 2
+
+
 def test_extract_counterexample_ignores_trailing_text_and_misclassification():
     err = (
         "The prover found a counterexample, consider the following assignment:\n"

@@ -1,15 +1,20 @@
-"""Pluggable LLM / Agent backend protocol and deterministic scripted backend (Phase 2).
+"""Pluggable LLM / Agent backend protocol, shared prompts, ScriptedBackend, and FallbackAgentBackend.
 
 Divergence from `paper.pdf` (tracked in `AGENTS.md`):
 - `paper.pdf` runs Claude Code `v2.1.319` with `DeepSeek-V4.1-Flash-1017` (and
-  commercial LLMs for RIDECORE). For ToS compliance, this repository targets
-  the Google Antigravity Python SDK (`google-antigravity`) via
-  `agent/agy_backend.py` (`AntigravitySDKBackend`), alongside the deterministic
-  `ScriptedBackend` here for offline tests and reproducible CI.
+  commercial LLMs for RIDECORE). For ToS compliance, this repository provides
+  two separate Antigravity backends:
+  1. `AntigravitySDKBackend` (`agent/agy_backend.py`) using `google-antigravity`.
+  2. `AntigravityCLIBackend` (`agent/agy_cli_backend.py`) using the `agy` CLI
+     headless print mode (`agy -p --output-format json`), also usable as an
+     automatic fallback via `FallbackAgentBackend` when SDK credentials are
+     unavailable but the user is signed into `agy`.
+  Alongside `ScriptedBackend` here for offline tests and reproducible CI.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
@@ -18,10 +23,12 @@ from typing import AsyncIterator, Callable, List, Optional, Protocol, Tuple
 
 from agent.models import BugConfirmationResult, IRNode, ProofEdge, VerificationTask
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class TokenUsage:
-    """Token accounting for one agentic invocation (aligned with AGY `UsageMetadata`)."""
+    """Token accounting for one agentic invocation (aligned with AGY SDK & CLI)."""
 
     input_tokens: int = 0
     output_tokens: int = 0
@@ -54,6 +61,162 @@ def extract_code_block(text: str, lang: str = "lean") -> str:
         body = text.split("```", 1)[1]
         return body.split("```", 1)[0].strip() + "\n"
     return text.strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Shared prompt builders & IR helpers (single source of truth for SDK & CLI)
+# ---------------------------------------------------------------------------
+
+
+def build_propose_ir_prompt(
+    task: VerificationTask,
+    duv_node: IRNode,
+    ref_node: IRNode,
+    *,
+    mention_check_tool: bool = False,
+) -> str:
+    tool_hint = "Validate the Lean module with `check_lean_candidate` before answering.\n" if mention_check_tool else ""
+    return (
+        f"Propose a single executable Lean 4 Speculated IR bridging DUV ({duv_node.qualified_fn}) "
+        f"and REF ({ref_node.qualified_fn}) for module `{task.top}`.\n"
+        f"Return a Lean 4 module in namespace `{task.proof_namespace}.IR1` defining `eval`.\n"
+        f"{tool_hint}"
+        f"DUV wrapper:\n```lean\n{duv_node.lean_code}\n```\n"
+        f"REF:\n```lean\n{ref_node.lean_code}\n```\n"
+    )
+
+
+def find_revisable_ir(chain: List[IRNode], failed_edge: ProofEdge) -> Optional[IRNode]:
+    return next(
+        (n for n in chain if n.node_id in (failed_edge.lhs_id, failed_edge.rhs_id) and n.kind not in ("duv", "ref")),
+        None,
+    )
+
+
+def build_revise_ir_prompt(
+    target: IRNode,
+    feedback: str,
+    *,
+    mention_check_tool: bool = False,
+) -> str:
+    tool_hint = (
+        "Validate the revised Lean module with `check_lean_candidate` before answering.\n"
+        if mention_check_tool
+        else ""
+    )
+    return (
+        f"Revise Speculated IR `{target.node_id}` (`{target.lean_module}`) to fix this mismatch:\n"
+        f"{feedback}\n\n"
+        f"{tool_hint}"
+        f"Current IR:\n```lean\n{target.lean_code}\n```\n"
+    )
+
+
+def build_subdivide_edge_prompt(
+    task: VerificationTask,
+    lhs: IRNode,
+    rhs: IRNode,
+    new_id: str,
+    timeout_report: str,
+    *,
+    mention_check_tool: bool = False,
+) -> str:
+    tool_hint = ", validated with `check_lean_candidate`" if mention_check_tool else ""
+    return (
+        f"Proof edge `{lhs.node_id} ≡ {rhs.node_id}` timed out ({timeout_report}).\n"
+        f"Propose a finer-grained intermediate Lean 4 Speculated IR in namespace "
+        f"`{task.proof_namespace}.{new_id}` defining `eval`{tool_hint}.\n"
+    )
+
+
+def build_prove_edge_prompt(
+    lhs: IRNode,
+    rhs: IRNode,
+    edge: ProofEdge,
+    *,
+    mention_check_tool: bool = False,
+) -> str:
+    tool_hint = (
+        "Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
+        if mention_check_tool
+        else ""
+    )
+    return (
+        f"Write a complete Lean 4 proof module `{edge.lean_module}` proving theorem "
+        f"`{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
+        f"with zero sorry/admit/custom axioms and ending with `#print axioms {edge.theorem_name}`.\n"
+        f"{tool_hint}"
+        f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
+        f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
+    )
+
+
+def build_diagnose_and_patch_prompt(
+    task: VerificationTask,
+    bug: BugConfirmationResult,
+    rtl_source: str,
+) -> str:
+    return (
+        f"Confirmed RTL bug in `{task.top}`:\n"
+        f"Inputs: {bug.trigger_inputs}\nRTL: {bug.rtl_outputs}\nREF: {bug.ref_outputs}\n"
+        f"Return the complete repaired RTL source inside a single fenced code block.\n"
+        f"```\n{rtl_source}\n```\n"
+    )
+
+
+def make_proposed_ir1(task: VerificationTask, lean_code: str, description: str) -> IRNode:
+    return IRNode(
+        node_id="IR1",
+        kind="temporal_ir",
+        lean_module=f"{task.proof_namespace}.IR1",
+        lean_namespace=f"{task.proof_namespace}.IR1",
+        entry_fn="eval",
+        lean_code=lean_code,
+        description=description,
+    )
+
+
+def replace_ir_in_chain(chain: List[IRNode], target: IRNode, new_code: str) -> List[IRNode]:
+    new_chain = list(chain)
+    idx = new_chain.index(target)
+    new_chain[idx] = IRNode(
+        node_id=target.node_id,
+        kind=target.kind,
+        lean_module=target.lean_module,
+        lean_namespace=target.lean_namespace,
+        entry_fn=target.entry_fn,
+        lean_code=new_code,
+        version=target.version + 1,
+        description=target.description,
+    )
+    return new_chain
+
+
+def insert_subdivided_ir(
+    task: VerificationTask,
+    chain: List[IRNode],
+    lhs: IRNode,
+    rhs: IRNode,
+    new_id: str,
+    new_code: str,
+) -> List[IRNode]:
+    mid = IRNode(
+        node_id=new_id,
+        kind="spec_ir",
+        lean_module=f"{task.proof_namespace}.{new_id}",
+        lean_namespace=f"{task.proof_namespace}.{new_id}",
+        entry_fn="eval",
+        lean_code=new_code,
+        description=f"Subdivision between {lhs.node_id} and {rhs.node_id}",
+    )
+    new_chain = list(chain)
+    new_chain.insert(new_chain.index(rhs), mid)
+    return new_chain
+
+
+# ---------------------------------------------------------------------------
+# Backend protocols & deterministic / fallback implementations
+# ---------------------------------------------------------------------------
 
 
 class AgentSession(Protocol):
@@ -118,6 +281,121 @@ class AgentBackend(Protocol):
     ) -> AbstractAsyncContextManager[AgentSession]:
         """Open a task-scoped session bound to `task` and `lean_dir`."""
         ...
+
+
+class _FallbackSession:
+    """Session wrapper that tries `primary` first and transparently falls back to `fallback`."""
+
+    def __init__(
+        self,
+        *,
+        task: VerificationTask,
+        lean_dir: Path,
+        primary_session: Optional[AgentSession],
+        fallback_backend: AgentBackend,
+        fallback_reason: Optional[str] = None,
+    ) -> None:
+        self._task = task
+        self._lean_dir = lean_dir
+        self._primary = primary_session
+        self._fallback_backend = fallback_backend
+        self._fallback_cm: Optional[AbstractAsyncContextManager[AgentSession]] = None
+        self._fallback_session: Optional[AgentSession] = None
+        self.using_fallback: bool = primary_session is None
+        self.fallback_reason: Optional[str] = fallback_reason
+
+    async def _get_fallback(self) -> AgentSession:
+        if self._fallback_session is None:
+            self._fallback_cm = self._fallback_backend.open_session(self._task, self._lean_dir)
+            self._fallback_session = await self._fallback_cm.__aenter__()
+        return self._fallback_session
+
+    async def _call(self, method: str, *args):
+        if not self.using_fallback and self._primary is not None:
+            try:
+                return await getattr(self._primary, method)(*args)
+            except Exception as exc:  # noqa: BLE001
+                self.using_fallback = True
+                self.fallback_reason = f"{type(exc).__name__}: {exc}"
+                logger.warning("Primary backend failed in %s (%s); falling back to CLI backend.", method, exc)
+        fb = await self._get_fallback()
+        return await getattr(fb, method)(*args)
+
+    async def close_fallback(self) -> None:
+        if self._fallback_cm is not None:
+            await self._fallback_cm.__aexit__(None, None, None)
+            self._fallback_cm = None
+            self._fallback_session = None
+
+    async def propose_ir_chain(
+        self, task: VerificationTask, duv_node: IRNode, ref_node: IRNode
+    ) -> Tuple[List[IRNode], TokenUsage]:
+        return await self._call("propose_ir_chain", task, duv_node, ref_node)
+
+    async def revise_ir(
+        self, task: VerificationTask, chain: List[IRNode], failed_edge: ProofEdge, feedback: str
+    ) -> Tuple[List[IRNode], TokenUsage]:
+        return await self._call("revise_ir", task, chain, failed_edge, feedback)
+
+    async def subdivide_edge(
+        self, task: VerificationTask, chain: List[IRNode], timed_out_edge: ProofEdge, timeout_report: str
+    ) -> Tuple[List[IRNode], TokenUsage]:
+        return await self._call("subdivide_edge", task, chain, timed_out_edge, timeout_report)
+
+    async def prove_edge(
+        self, task: VerificationTask, lhs: IRNode, rhs: IRNode, edge: ProofEdge
+    ) -> Tuple[str, TokenUsage]:
+        return await self._call("prove_edge", task, lhs, rhs, edge)
+
+    async def diagnose_and_patch(
+        self, task: VerificationTask, bug: BugConfirmationResult, rtl_source: str
+    ) -> Tuple[Optional[Tuple[Path, str, str]], TokenUsage]:
+        return await self._call("diagnose_and_patch", task, bug, rtl_source)
+
+
+class FallbackAgentBackend:
+    """Tries `primary` (e.g. `AntigravitySDKBackend`) and falls back to `fallback` (e.g. `AntigravityCLIBackend`).
+
+    Handles both session-open failures (e.g. missing SDK API key / Vertex auth)
+    and runtime call failures by transparently switching to the fallback backend.
+    """
+
+    def __init__(self, primary: AgentBackend, fallback: AgentBackend) -> None:
+        self.primary = primary
+        self.fallback = fallback
+
+    @asynccontextmanager
+    async def open_session(
+        self,
+        task: VerificationTask,
+        lean_dir: Path,
+    ) -> AsyncIterator[_FallbackSession]:
+        primary_cm: Optional[AbstractAsyncContextManager[AgentSession]] = None
+        primary_session: Optional[AgentSession] = None
+        fallback_reason: Optional[str] = None
+
+        try:
+            primary_cm = self.primary.open_session(task, lean_dir)
+            primary_session = await primary_cm.__aenter__()
+        except Exception as exc:  # noqa: BLE001
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+            logger.warning("Primary backend open_session failed (%s); falling back to CLI backend.", exc)
+            primary_cm = None
+            primary_session = None
+
+        session = _FallbackSession(
+            task=task,
+            lean_dir=lean_dir,
+            primary_session=primary_session,
+            fallback_backend=self.fallback,
+            fallback_reason=fallback_reason,
+        )
+        try:
+            yield session
+        finally:
+            await session.close_fallback()
+            if primary_cm is not None:
+                await primary_cm.__aexit__(None, None, None)
 
 
 class _ScriptedSession:

@@ -39,7 +39,20 @@ from google.antigravity import (
 )
 from google.antigravity.types import BudgetConfig
 
-from agent.llm_backend import AgentSession, TokenUsage, extract_code_block
+from agent.llm_backend import (
+    AgentSession,
+    TokenUsage,
+    build_diagnose_and_patch_prompt,
+    build_propose_ir_prompt,
+    build_prove_edge_prompt,
+    build_revise_ir_prompt,
+    build_subdivide_edge_prompt,
+    extract_code_block,
+    find_revisable_ir,
+    insert_subdivided_ir,
+    make_proposed_ir1,
+    replace_ir_in_chain,
+)
 from agent.models import BugConfirmationResult, IRNode, ProofEdge, VerificationTask
 from verification.proof_audit import (
     count_theorems,
@@ -132,8 +145,8 @@ def make_check_lean_candidate_tool(
                 return json.dumps({
                     "ok": False,
                     "forbidden_hits": forbidden,
-                    "audited_theorems": [],
-                    "disallowed_axioms": [],
+                    "audited_theorems": {},
+                    "disallowed_axioms": {},
                     "stdout": "",
                     "stderr": "Forbidden tokens detected (sorry/admit/axiom).",
                 })
@@ -151,8 +164,8 @@ def make_check_lean_candidate_tool(
                 return json.dumps({
                     "ok": False,
                     "forbidden_hits": [],
-                    "audited_theorems": [],
-                    "disallowed_axioms": [],
+                    "audited_theorems": {},
+                    "disallowed_axioms": {},
                     "stdout": "",
                     "stderr": f"Lean check timed out after {timeout_s}s.",
                 })
@@ -242,26 +255,10 @@ class _AGYSession:
         duv_node: IRNode,
         ref_node: IRNode,
     ) -> Tuple[List[IRNode], TokenUsage]:
-        prompt = (
-            f"Propose a single executable Lean 4 Speculated IR bridging DUV ({duv_node.qualified_fn}) "
-            f"and REF ({ref_node.qualified_fn}) for module `{task.top}`.\n"
-            f"Return a Lean 4 module in namespace `{task.proof_namespace}.IR1` defining `eval`.\n"
-            f"Validate the Lean module with `check_lean_candidate` before answering.\n"
-            f"DUV wrapper:\n```lean\n{duv_node.lean_code}\n```\n"
-            f"REF:\n```lean\n{ref_node.lean_code}\n```\n"
-        )
+        prompt = build_propose_ir_prompt(task, duv_node, ref_node, mention_check_tool=True)
         raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
         code = extract_code_block(raw, "lean")
-        ir1 = IRNode(
-            node_id="IR1",
-            kind="temporal_ir",
-            lean_module=f"{task.proof_namespace}.IR1",
-            lean_namespace=f"{task.proof_namespace}.IR1",
-            entry_fn="eval",
-            lean_code=code,
-            description="AGY-proposed Speculated IR",
-        )
-        return [ir1], usage
+        return [make_proposed_ir1(task, code, "AGY SDK-proposed Speculated IR")], usage
 
     async def revise_ir(
         self,
@@ -270,33 +267,12 @@ class _AGYSession:
         failed_edge: ProofEdge,
         feedback: str,
     ) -> Tuple[List[IRNode], TokenUsage]:
-        target = next(
-            (n for n in chain if n.node_id in (failed_edge.lhs_id, failed_edge.rhs_id) and n.kind not in ("duv", "ref")),
-            None,
-        )
+        target = find_revisable_ir(chain, failed_edge)
         if target is None:
             return chain, TokenUsage()
-        prompt = (
-            f"Revise Speculated IR `{target.node_id}` (`{target.lean_module}`) to fix this mismatch:\n"
-            f"{feedback}\n\n"
-            f"Validate the revised Lean module with `check_lean_candidate` before answering.\n"
-            f"Current IR:\n```lean\n{target.lean_code}\n```\n"
-        )
+        prompt = build_revise_ir_prompt(target, feedback, mention_check_tool=True)
         raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
-        code = extract_code_block(raw, "lean")
-        new_chain = list(chain)
-        idx = new_chain.index(target)
-        new_chain[idx] = IRNode(
-            node_id=target.node_id,
-            kind=target.kind,
-            lean_module=target.lean_module,
-            lean_namespace=target.lean_namespace,
-            entry_fn=target.entry_fn,
-            lean_code=code,
-            version=target.version + 1,
-            description=target.description,
-        )
-        return new_chain, usage
+        return replace_ir_in_chain(chain, target, extract_code_block(raw, "lean")), usage
 
     async def subdivide_edge(
         self,
@@ -308,26 +284,9 @@ class _AGYSession:
         lhs = next(n for n in chain if n.node_id == timed_out_edge.lhs_id)
         rhs = next(n for n in chain if n.node_id == timed_out_edge.rhs_id)
         new_id = f"IR_sub_{len(chain)}"
-        prompt = (
-            f"Proof edge `{lhs.node_id} ≡ {rhs.node_id}` timed out ({timeout_report}).\n"
-            f"Propose a finer-grained intermediate Lean 4 Speculated IR in namespace "
-            f"`{task.proof_namespace}.{new_id}` defining `eval`, validated with `check_lean_candidate`.\n"
-        )
+        prompt = build_subdivide_edge_prompt(task, lhs, rhs, new_id, timeout_report, mention_check_tool=True)
         raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
-        code = extract_code_block(raw, "lean")
-        mid = IRNode(
-            node_id=new_id,
-            kind="spec_ir",
-            lean_module=f"{task.proof_namespace}.{new_id}",
-            lean_namespace=f"{task.proof_namespace}.{new_id}",
-            entry_fn="eval",
-            lean_code=code,
-            description=f"Subdivision between {lhs.node_id} and {rhs.node_id}",
-        )
-        new_chain = list(chain)
-        insert_pos = new_chain.index(rhs)
-        new_chain.insert(insert_pos, mid)
-        return new_chain, usage
+        return insert_subdivided_ir(task, chain, lhs, rhs, new_id, extract_code_block(raw, "lean")), usage
 
     async def prove_edge(
         self,
@@ -344,14 +303,7 @@ class _AGYSession:
             max_model_calls=self._config.max_prover_model_calls,
             extra_tools=[self._check_tool],
         )
-        prompt = (
-            f"Write a complete Lean 4 proof module `{edge.lean_module}` proving theorem "
-            f"`{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
-            f"with zero sorry/admit/custom axioms and ending with `#print axioms {edge.theorem_name}`.\n"
-            f"Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
-            f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
-            f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
-        )
+        prompt = build_prove_edge_prompt(lhs, rhs, edge, mention_check_tool=True)
         async with self._agent_factory(prover_cfg) as prover:
             raw, usage = await self._chat(prover, prompt, timeout_s=self._config.edge_timeout_s)
         return extract_code_block(raw, "lean"), usage
@@ -362,15 +314,10 @@ class _AGYSession:
         bug: BugConfirmationResult,
         rtl_source: str,
     ) -> Tuple[Optional[Tuple[Path, str, str]], TokenUsage]:
-        prompt = (
-            f"Confirmed RTL bug in `{task.top}`:\n"
-            f"Inputs: {bug.trigger_inputs}\nRTL: {bug.rtl_outputs}\nREF: {bug.ref_outputs}\n"
-            f"Return the complete repaired RTL source inside a single fenced code block.\n"
-            f"```\n{rtl_source}\n```\n"
-        )
+        prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source)
         raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
         patched = extract_code_block(raw, "")
-        return (task.rtl_files[0], patched, f"AGY ({self._config.planner_model}) repair for {bug.trigger_inputs}"), usage
+        return (task.rtl_files[0], patched, f"AGY SDK ({self._config.planner_model}) repair for {bug.trigger_inputs}"), usage
 
 
 class AntigravitySDKBackend:

@@ -36,7 +36,12 @@ from agent.agy_backend import (  # noqa: E402
     DEFAULT_PLANNER_MODEL,
     DEFAULT_PROVER_MODEL,
 )
-from agent.llm_backend import AgentBackend, ScriptedBackend  # noqa: E402
+from agent.agy_cli_backend import (  # noqa: E402
+    AGYCLIConfig,
+    AntigravityCLIBackend,
+    DEFAULT_CLI_EFFORT,
+)
+from agent.llm_backend import AgentBackend, FallbackAgentBackend, ScriptedBackend  # noqa: E402
 from agent.models import (  # noqa: E402
     BugConfirmationResult,
     IRNode,
@@ -596,9 +601,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run TheoremV Phase 2 exit-gate verification.")
     parser.add_argument(
         "--backend",
-        choices=("scripted", "agy"),
+        choices=("scripted", "agy", "agy-sdk", "agy-cli"),
         default="scripted",
-        help="Agent backend to use: 'scripted' (deterministic local/CI) or 'agy' (Antigravity SDK).",
+        help=(
+            "Agent backend: 'scripted' (deterministic local/CI), 'agy' (Antigravity SDK "
+            "with automatic fallback to `agy` CLI), 'agy-sdk' (SDK only), or 'agy-cli' (`agy` CLI only)."
+        ),
     )
     parser.add_argument(
         "--planner-model",
@@ -609,6 +617,17 @@ def main() -> int:
         "--prover-model",
         default=DEFAULT_PROVER_MODEL,
         help=f"AGY parallel edge-prover model (default: {DEFAULT_PROVER_MODEL}).",
+    )
+    parser.add_argument(
+        "--cli-effort",
+        default=DEFAULT_CLI_EFFORT,
+        choices=("low", "medium", "high", "xhigh"),
+        help=f"Reasoning effort suffix when using `agy` CLI backend (default: {DEFAULT_CLI_EFFORT}).",
+    )
+    parser.add_argument(
+        "--agy-bin",
+        default="agy",
+        help="Path or binary name for the Antigravity CLI (default: agy).",
     )
     parser.add_argument(
         "--vertex",
@@ -626,7 +645,7 @@ def main() -> int:
     args = parser.parse_args()
 
     t_all = time.perf_counter()
-    if args.backend == "agy":
+    if args.backend in ("agy", "agy-sdk", "agy-cli"):
         agy_cfg = AGYConfig(
             planner_model=args.planner_model,
             prover_model=args.prover_model,
@@ -634,7 +653,21 @@ def main() -> int:
             project=args.project,
             location=args.location,
         )
-        backend: AgentBackend = AntigravitySDKBackend(agy_cfg)
+        cli_cfg = AGYCLIConfig(
+            planner_model=args.planner_model,
+            prover_model=args.prover_model,
+            effort=args.cli_effort,
+            agy_bin=args.agy_bin,
+        )
+        if args.backend == "agy-sdk":
+            backend: AgentBackend = AntigravitySDKBackend(agy_cfg)
+        elif args.backend == "agy-cli":
+            backend = AntigravityCLIBackend(cli_cfg)
+        else:
+            backend = FallbackAgentBackend(
+                primary=AntigravitySDKBackend(agy_cfg),
+                fallback=AntigravityCLIBackend(cli_cfg),
+            )
     else:
         backend = build_scripted_backend()
     orchestrator = TheoremVOrchestrator(backend, LEAN_DIR, max_workers=4)

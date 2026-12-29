@@ -7,7 +7,7 @@ Clean-room, open-source reproduction of *QiMeng-TheoremV: Agentic Theorem Provin
 - **Multi-HDL RTL-to-Lean 4 compiler (`compiler/`):** Elaborates Verilog, SystemVerilog (via Yosys), and synthesizable VHDL-2008 (via `ghdl --synth --out=verilog` into Yosys) into word-level hierarchical Lean 4 `BitVec` state machines (`Input`, `State`, `Output`, `outputs`, `step`), with per-output port-level dependency splitting to break false combinational loops.
 - **Translator soundness gate (`verification/diff_validator.py`, `verification/cocotb_runner.py`):** Differential validation of compiled Lean 4 FSMs against Verilator or GHDL via cocotb over `>= 10,000` post-reset cycles with `0` mismatches and X/Z/U rejection.
 - **Python golden references & Lean differential filter (`verification/ref_translator.py`, `agent/diff_filter.py`):** Translates pure unsigned integer Python reference functions to Lean 4 `BitVec` models (rejecting unsafe `Sub`, `Invert`, `USub`, and non-returning `if`/`else` branches) and filters candidate Speculated IRs in Lean.
-- **Speculated IR orchestrator & closed-loop repair (`agent/`, `verification/bug_replay.py`):** Propose → Lean diff filter → parallel subagent prove → revise/subdivide → transitivity composition → kernel `#print axioms` audit, with fingerprint-based edge proof reuse across Stage 3 repairs. Uses a pluggable async `AgentBackend` (`ScriptedBackend` for deterministic CI runs; `AntigravitySDKBackend` via `google-antigravity` with `gemini-4-neon` planner and `gemini-helium` parallel provers).
+- **Speculated IR orchestrator & closed-loop repair (`agent/`, `verification/bug_replay.py`):** Propose → Lean diff filter → parallel subagent prove → revise/subdivide → transitivity composition → kernel `#print axioms` audit, with fingerprint-based edge proof reuse across Stage 3 repairs. Uses a pluggable async `AgentBackend` (`ScriptedBackend` for deterministic CI runs; `AntigravitySDKBackend` via `google-antigravity` and `AntigravityCLIBackend` via headless `agy` CLI with automatic SDK-to-CLI fallback, defaulting to `gemini-4-neon` planner and `gemini-helium` parallel provers).
 - **Open-source baselines & trust-base audit (`verification/sby_baseline.py`, `verification/proof_audit.py`):** SymbiYosys (`sby` + Z3 BMC, supporting explicit `vhdl_top`) and direct no-IR ablation, plus static forbidden-token scanning (`sorry`/`admit`/`axiom`) and `#print axioms` verification allowing only standard Lean axioms and `TheoremV.*._native.bv_decide.ax_*`.
 - **Controlled benchmarks (`benchmarks/phase1/`, `benchmarks/phase2/`):**
   - Phase 1: `alu32.v`, `acc_fsm.sv`, `false_loop_hier.v`, `mac_vhdl.vhd`.
@@ -40,8 +40,12 @@ uv run python scripts/verify_phase0_1.py
 # Run Phase 2 Speculated IR prover, bug confirmation/repair, and baselines
 uv run python scripts/verify_phase2.py --backend scripted
 
-# Optional: run Phase 2 with live Antigravity SDK backend (gemini-4-neon planner, gemini-helium prover)
+# Optional: run Phase 2 with live Antigravity (SDK with automatic `agy` CLI fallback)
 uv run python scripts/verify_phase2.py --backend agy
+
+# Or select a specific Antigravity backend explicitly:
+uv run python scripts/verify_phase2.py --backend agy-sdk
+uv run python scripts/verify_phase2.py --backend agy-cli
 ```
 
 ## Key files
