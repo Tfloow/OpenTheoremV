@@ -1,0 +1,274 @@
+"""Parallel subagent edge prover and per-edge Lean 4 kernel checker (Phase 2, M2.2).
+
+Single owner of:
+- Dispatching adjacent equivalence edges (`DUV ≡ IR1`, ..., `IRk ≡ REF`) to
+  isolated parallel workers.
+- Caching/reusing kernel-verified edge proofs by `ProofEdge.fingerprint` so
+  Stage 3 RTL repairs never re-prove intact `IR ≡ REF` edges.
+- Auditing every proved edge for zero `sorry`/`admit`/custom axioms.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from agent.llm_backend import AgentBackend, TokenUsage
+from agent.models import EdgeProofResult, IRNode, ProofEdge, VerificationTask
+from verification.proof_audit import (
+    count_theorems,
+    lean_env,
+    parse_axiom_audit,
+    scan_forbidden_tokens,
+)
+
+# Matches bv_decide counterexample hints like `a = 0xff#8` or `in_a = 255#8`
+_CEX_ASSIGN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*(0x[0-9a-fA-F]+|\d+)(?:#\d+)?")
+
+
+def module_to_lean_path(lean_dir: Path, module_name: str) -> Path:
+    """Convert a dotted Lean module name like `TheoremV.Proofs.Foo.Bar` to a `.lean` path."""
+    return lean_dir.joinpath(*module_name.split(".")).with_suffix(".lean")
+
+
+def extract_counterexample_from_lean_output(
+    output: str,
+    operand_names: List[str],
+) -> Optional[Dict[str, int]]:
+    """Best-effort extraction of concrete counterexample assignments from Lean/bv_decide output."""
+    found: Dict[str, int] = {}
+    name_lookup = {n: n for n in operand_names}
+    for n in operand_names:
+        name_lookup[f"in_{n}"] = n
+    for m in _CEX_ASSIGN_RE.finditer(output):
+        raw_name, raw_val = m.group(1), m.group(2)
+        if raw_name in name_lookup:
+            found[name_lookup[raw_name]] = int(raw_val, 0)
+    if all(n in found for n in operand_names) and operand_names:
+        return found
+    return None
+
+
+def _prove_single_edge(
+    task: VerificationTask,
+    lhs: IRNode,
+    rhs: IRNode,
+    edge: ProofEdge,
+    backend: AgentBackend,
+    lean_dir: Path,
+    proof_cache: Dict[str, EdgeProofResult],
+    timeout_s: float,
+) -> Tuple[EdgeProofResult, TokenUsage]:
+    """Prove one adjacent edge, reusing a cached kernel-checked proof if fingerprint matches."""
+    if edge.fingerprint and edge.fingerprint in proof_cache:
+        cached = proof_cache[edge.fingerprint]
+        if cached.status == "proved":
+            return (
+                EdgeProofResult(
+                    edge_key=edge.edge_key,
+                    status="proved",
+                    proof_code=cached.proof_code,
+                    theorem_name=cached.theorem_name,
+                    lean_module=cached.lean_module,
+                    build_s=0.0,
+                    elapsed_s=0.0,
+                    tokens_used=0,
+                    reused=True,
+                ),
+                TokenUsage(0, 0),
+            )
+
+    t0 = time.perf_counter()
+    try:
+        proof_code, usage = backend.prove_edge(task, lhs, rhs, edge)
+    except TimeoutError as exc:
+        return (
+            EdgeProofResult(
+                edge_key=edge.edge_key,
+                status="timeout",
+                theorem_name=edge.theorem_name,
+                lean_module=edge.lean_module,
+                elapsed_s=round(time.perf_counter() - t0, 3),
+                error_message=str(exc),
+            ),
+            TokenUsage(0, 0),
+        )
+
+    proof_path = module_to_lean_path(lean_dir, edge.lean_module)
+    proof_path.parent.mkdir(parents=True, exist_ok=True)
+    proof_path.write_text(proof_code, encoding="utf-8")
+
+    # Static forbidden-token check before invoking Lean
+    forbidden = scan_forbidden_tokens(proof_path.parent, repo_root=lean_dir.parent)
+    file_forbidden = [h for h in forbidden if proof_path.name in h]
+    if file_forbidden:
+        return (
+            EdgeProofResult(
+                edge_key=edge.edge_key,
+                status="error",
+                proof_code=proof_code,
+                theorem_name=edge.theorem_name,
+                lean_module=edge.lean_module,
+                elapsed_s=round(time.perf_counter() - t0, 3),
+                tokens_used=usage.total,
+                error_message="Forbidden Lean token in subagent proof: " + "; ".join(file_forbidden),
+            ),
+            usage,
+        )
+
+    # Kernel check via `lake build <module>` + `lake env lean <rel_path>` for `#print axioms`
+    rel_path = str(proof_path.relative_to(lean_dir))
+    t_build = time.perf_counter()
+    try:
+        build_res = subprocess.run(
+            ["lake", "build", edge.lean_module],
+            cwd=lean_dir,
+            env=lean_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            EdgeProofResult(
+                edge_key=edge.edge_key,
+                status="timeout",
+                proof_code=proof_code,
+                theorem_name=edge.theorem_name,
+                lean_module=edge.lean_module,
+                build_s=round(time.perf_counter() - t_build, 3),
+                elapsed_s=round(time.perf_counter() - t0, 3),
+                tokens_used=usage.total,
+                error_message=f"Lean kernel check timed out after {timeout_s}s",
+            ),
+            usage,
+        )
+    build_s = round(time.perf_counter() - t_build, 3)
+
+    if build_res.returncode != 0:
+        combined = f"{build_res.stdout}\n{build_res.stderr}"
+        op_names = [p.name for p in task.protocol.operand_ports]
+        cex = extract_counterexample_from_lean_output(combined, op_names)
+        if cex is not None or "counterexample" in combined.lower():
+            return (
+                EdgeProofResult(
+                    edge_key=edge.edge_key,
+                    status="counterexample",
+                    proof_code=proof_code,
+                    theorem_name=edge.theorem_name,
+                    lean_module=edge.lean_module,
+                    build_s=build_s,
+                    elapsed_s=round(time.perf_counter() - t0, 3),
+                    tokens_used=usage.total,
+                    counterexample=cex,
+                    error_message=combined.strip(),
+                ),
+                usage,
+            )
+        return (
+            EdgeProofResult(
+                edge_key=edge.edge_key,
+                status="error",
+                proof_code=proof_code,
+                theorem_name=edge.theorem_name,
+                lean_module=edge.lean_module,
+                build_s=build_s,
+                elapsed_s=round(time.perf_counter() - t0, 3),
+                tokens_used=usage.total,
+                error_message=combined.strip(),
+            ),
+            usage,
+        )
+
+    audit_res = subprocess.run(
+        ["lake", "env", "lean", rel_path],
+        cwd=lean_dir,
+        env=lean_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    combined_audit = f"{audit_res.stdout}\n{audit_res.stderr}"
+    audited, disallowed = parse_axiom_audit(combined_audit)
+    thm_count = count_theorems(proof_code)
+    if audit_res.returncode != 0 or disallowed or len(audited) < thm_count:
+        return (
+            EdgeProofResult(
+                edge_key=edge.edge_key,
+                status="error",
+                proof_code=proof_code,
+                theorem_name=edge.theorem_name,
+                lean_module=edge.lean_module,
+                build_s=build_s,
+                elapsed_s=round(time.perf_counter() - t0, 3),
+                tokens_used=usage.total,
+                error_message=(
+                    f"Axiom audit failed for {edge.lean_module}: "
+                    f"audited={len(audited)}/{thm_count}, disallowed={disallowed}"
+                ),
+            ),
+            usage,
+        )
+
+    result = EdgeProofResult(
+        edge_key=edge.edge_key,
+        status="proved",
+        proof_code=proof_code,
+        theorem_name=edge.theorem_name,
+        lean_module=edge.lean_module,
+        build_s=build_s,
+        elapsed_s=round(time.perf_counter() - t0, 3),
+        tokens_used=usage.total,
+        reused=False,
+    )
+    if edge.fingerprint:
+        proof_cache[edge.fingerprint] = result
+    return result, usage
+
+
+def prove_edges_parallel(
+    task: VerificationTask,
+    nodes_by_id: Dict[str, IRNode],
+    edges: List[ProofEdge],
+    backend: AgentBackend,
+    lean_dir: Path,
+    proof_cache: Dict[str, EdgeProofResult],
+    max_workers: int = 4,
+    timeout_s: float = 120.0,
+) -> Tuple[List[EdgeProofResult], TokenUsage]:
+    """Dispatch all adjacent equivalence edges to isolated parallel subagents."""
+    if not edges:
+        return [], TokenUsage(0, 0)
+
+    results_by_key: Dict[str, EdgeProofResult] = {}
+    total_in = 0
+    total_out = 0
+
+    worker_count = max(1, min(max_workers, len(edges)))
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = {
+            pool.submit(
+                _prove_single_edge,
+                task,
+                nodes_by_id[e.lhs_id],
+                nodes_by_id[e.rhs_id],
+                e,
+                backend,
+                lean_dir,
+                proof_cache,
+                timeout_s,
+            ): e
+            for e in edges
+        }
+        for fut in as_completed(futures):
+            res, usage = fut.result()
+            results_by_key[res.edge_key] = res
+            total_in += usage.input_tokens
+            total_out += usage.output_tokens
+
+    ordered = [results_by_key[e.edge_key] for e in edges]
+    return ordered, TokenUsage(total_in, total_out)
