@@ -280,7 +280,7 @@ def collect_lean_modules(repo_root: Path) -> Tuple[LakeConfigInfo, List[LeanModu
 
 
 def _rst_code(text: str) -> str:
-    return f"``{text}``" if text else "—"
+    return f"``{text}``" if text else "none"
 
 
 def _rst_list_table(
@@ -365,14 +365,14 @@ def _render_python_inventory_rst(py_modules: Sequence[PythonModuleInfo]) -> str:
             f":py:mod:`{m.module}`",
             _rst_code(m.rel_path),
             str(m.loc),
-            cls_str or "—",
-            fn_str or "—",
+            cls_str or "none",
+            fn_str or "none",
         ])
 
     lines.extend(
         _rst_list_table(
-            f"Python Module Inventory ({len(py_modules)} modules)",
-            ["Module", "Source File", "LOC", "Public Classes", "Public Functions"],
+            f"Python module inventory ({len(py_modules)} modules)",
+            ["Module", "Source file", "LOC", "Public classes", "Public functions"],
             rows,
             widths=[20, 22, 6, 26, 26],
         )
@@ -382,7 +382,7 @@ def _render_python_inventory_rst(py_modules: Sequence[PythonModuleInfo]) -> str:
 
 def _render_package_api_rst(package: str, py_modules: Sequence[PythonModuleInfo]) -> str:
     pkg_mods = [m for m in py_modules if m.package == package]
-    title = f"``{package}`` Package API"
+    title = f"``{package}`` package API"
     lines = [
         ".. Auto-generated from Python ASTs at Sphinx build time.",
         "",
@@ -417,42 +417,42 @@ def _render_lean_index_rst(lake_cfg: LakeConfigInfo, lean_modules: Sequence[Lean
     lines: List[str] = [
         ".. Auto-generated from lean/lakefile.toml, lean/TheoremV.lean, and lean/TheoremV/**/*.lean.",
         "",
-        f"- **Lean Toolchain** (``lean/lean-toolchain``): ``{lake_cfg.toolchain}``",
-        f"- **Lake Package** (``lean/lakefile.toml``): ``{lake_cfg.package_name}``",
-        f"- **Default Lake Targets**: {', '.join(_rst_code(t) for t in lake_cfg.default_targets)}",
-        f"- **Root Imports in** ``lean/TheoremV.lean``: {', '.join(_rst_code(i) for i in lake_cfg.root_imports)}",
-        f"- **Total Indexed Lean Modules**: **{len(lean_modules)}** "
-        f"(Default target: **{len(by_cat['default_target'])}**, "
+        f"- **Lean toolchain.** ``{lake_cfg.toolchain}`` (from ``lean/lean-toolchain``).",
+        f"- **Lake package.** ``{lake_cfg.package_name}`` (from ``lean/lakefile.toml``).",
+        f"- **Default Lake targets.** {', '.join(_rst_code(t) for t in lake_cfg.default_targets)}.",
+        f"- **Root imports in ``lean/TheoremV.lean``.** {', '.join(_rst_code(i) for i in lake_cfg.root_imports)}.",
+        f"- **Indexed Lean modules.** **{len(lean_modules)}** total "
+        f"(default target: **{len(by_cat['default_target'])}**, "
         f"Ref: **{len(by_cat['ref'])}**, "
         f"Generated: **{len(by_cat['generated'])}**, "
-        f"Proofs: **{len(by_cat['proofs'])}**; "
-        f"total ``theorem``/``lemma`` declarations: **{total_theorems}**)",
+        f"Proofs: **{len(by_cat['proofs'])}**), "
+        f"with **{total_theorems}** ``theorem`` and ``lemma`` declarations.",
         "",
     ]
 
     sections = [
         (
             "default_target",
-            "Default Lake Target Modules (``lake build TheoremV``)",
+            "Default Lake target modules (``lake build TheoremV``)",
             "Imported directly by ``lean/TheoremV.lean`` and compiled by default.",
         ),
         (
             "ref",
-            "Golden Reference Modules (``lean/TheoremV/Ref/``)",
-            "Auto-translated from Python golden references by ``verification/ref_translator.py``. "
-            "Not in ``lean/TheoremV.lean``; built on demand via ``lake build TheoremV.Ref.<Name>``.",
+            "Golden reference modules (``lean/TheoremV/Ref/``)",
+            "Translated from Python golden references by ``verification/ref_translator.py``. "
+            "Not in ``lean/TheoremV.lean``. Built on demand via ``lake build TheoremV.Ref.<Name>``.",
         ),
         (
             "generated",
-            "Generated RTL FSM Modules (``lean/TheoremV/Generated/``)",
-            "Emitted by ``compiler/lean_emitter.py``. Not in ``lean/TheoremV.lean``; "
-            "new files are gitignored and built on demand via ``lake build TheoremV.Generated.<Mod>``.",
+            "Generated RTL FSM modules (``lean/TheoremV/Generated/``)",
+            "Emitted by ``compiler/lean_emitter.py``. Not in ``lean/TheoremV.lean``. "
+            "New files are gitignored and built on demand via ``lake build TheoremV.Generated.<Mod>``.",
         ),
         (
             "proofs",
-            "Proof Artifact Modules (``lean/TheoremV/Proofs/``)",
+            "Proof artifact modules (``lean/TheoremV/Proofs/``)",
             "Per-benchmark wrappers, Speculated IRs, edge proofs, and ``EndToEnd`` compositions. "
-            "Not in ``lean/TheoremV.lean``; audited by ``verification/proof_audit.py``.",
+            "Not in ``lean/TheoremV.lean``. Audited by ``verification/proof_audit.py``.",
         ),
     ]
 
@@ -470,8 +470,8 @@ def _render_lean_index_rst(lake_cfg: LakeConfigInfo, lean_modules: Sequence[Lean
                 decls_parts.append(f"{len(m.defs)} def/abbrev")
             if m.theorems:
                 decls_parts.append(f"{len(m.theorems)} thm")
-            decls_str = ", ".join(decls_parts) or "—"
-            axioms_str = ", ".join(_rst_code(a) for a in m.printed_axioms) if m.printed_axioms else "—"
+            decls_str = ", ".join(decls_parts) or "none"
+            axioms_str = ", ".join(_rst_code(a) for a in m.printed_axioms) if m.printed_axioms else "none"
             rows.append([
                 _rst_code(m.module),
                 _rst_code(m.rel_path),
@@ -482,7 +482,7 @@ def _render_lean_index_rst(lake_cfg: LakeConfigInfo, lean_modules: Sequence[Lean
         lines.extend(
             _rst_list_table(
                 f"{heading} ({len(mods)} modules)",
-                ["Lean Module", "Source File", "LOC", "Declarations", "``#print axioms`` Targets"],
+                ["Lean module", "Source file", "LOC", "Declarations", "``#print axioms`` targets"],
                 rows,
                 widths=[28, 28, 6, 16, 22],
             )

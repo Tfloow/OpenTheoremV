@@ -1,27 +1,22 @@
-TheoremV Documentation
+TheoremV documentation
 ======================
 
-Clean-room, open-source reproduction of *QiMeng-TheoremV* (Cao et al., ``arXiv:2611.36857``):
-agentic Lean 4 theorem proving with Speculated IRs for large-scale RTL formal verification.
+TheoremV is a clean-room, open-source reproduction of *QiMeng-TheoremV* (Cao et al., ``arXiv:2611.36857``). It proves cycle-accurate RTL designs equivalent to golden reference models in Lean 4 using Speculated IRs.
 
-All module APIs, Yosys cell-support tables, and Lean 4 module indices on this site are
-**derived directly from source code** (``agent/``, ``compiler/``, ``verification/``, and
-``lean/``) at Sphinx build time via ``docs/_ext/source_index.py``. The ``tests/`` directory
-is intentionally excluded from this documentation site.
+Sphinx builds every API page, Yosys cell table, and Lean 4 module index directly from the source files in ``agent/``, ``compiler/``, ``verification/``, and ``lean/`` via ``docs/_ext/source_index.py``. This site excludes ``tests/``.
 
-Building Locally (Offline)
---------------------------
+Build locally offline
+---------------------
 
 .. code-block:: bash
 
    uv sync --frozen --group docs
    uv run --group docs sphinx-build -b html -W --keep-going docs docs/_build/html
 
-The HTML output is written locally to ``docs/_build/html/index.html``. All diagrams are
-rendered to SVG locally via Graphviz (``dot``) with zero external CDN requests.
+Sphinx writes the HTML output to ``docs/_build/html/index.html``. Graphviz (``dot``) renders all diagrams to SVG locally with no network requests.
 
-Documentation Map
------------------
+Contents
+--------
 
 .. toctree::
    :maxdepth: 2

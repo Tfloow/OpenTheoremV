@@ -50,30 +50,30 @@ uv run python scripts/verify_phase2.py --backend agy-cli
 
 ## Documentation
 
-The repository includes an offline-reproducible Sphinx documentation site (Shibuya theme) in [`docs/`](docs/index.rst).
+The Sphinx documentation site lives in [`docs/`](docs/index.rst) and uses the Shibuya theme with a Braun-inspired stylesheet ([`docs/_static/braun.css`](docs/_static/braun.css)).
 
 ### Build and view locally
 
-Install `graphviz` (`dot`) for local SVG diagram rendering, then sync the `docs` dependency group and build:
+Install `graphviz` (`dot`) for local SVG diagram rendering, then sync the `docs` dependency group and build the HTML site:
 
 ```bash
 # Sync Python environment with Sphinx and Shibuya
 uv sync --frozen --group docs
 
-# Build HTML locally (warnings treated as errors)
+# Build HTML locally (warnings fail the build)
 uv run --group docs sphinx-build -b html -W --keep-going docs docs/_build/html
 
-# Serve locally in your browser
+# Serve locally in a browser
 python3 -m http.server -d docs/_build/html 8000
 ```
 
-Then open `http://localhost:8000` (or open `docs/_build/html/index.html` directly).
+Open `http://localhost:8000` or open `docs/_build/html/index.html` directly.
 
-### Keeping documentation in sync with the code
+### Keep documentation in sync with the code
 
-- **Auto-derived on every build.** [`docs/_ext/source_index.py`](docs/_ext/source_index.py) regenerates `docs/_generated/*.rst` automatically at Sphinx startup from live Python ASTs/signatures (`agent/`, `compiler/`, `verification/`; `tests/` is excluded), `compiler/cell_registry.py` (`COMB_CELL_TYPES`, `DFF_CELL_TYPES`), and `lean/lakefile.toml` / `lean/TheoremV.lean` / `lean/TheoremV/**/*.lean`. Adding or renaming modules, cells, or Lean proofs updates the generated tables and API pages automatically on the next build.
-- **Manual updates when architecture changes.** When changing pipeline stages, dataflow, known divergences from `paper.pdf`, or code edge cases/guards, update the corresponding Graphviz diagrams and prose in [`docs/architecture/`](docs/architecture/index.rst) or [`docs/lean/index.rst`](docs/lean/index.rst).
-- **Automated verification.** Run the sync test and strict build locally (also enforced by [`.github/workflows/docs.yml`](.github/workflows/docs.yml) whenever `docs/**` changes):
+- **Auto-derived on every build.** [`docs/_ext/source_index.py`](docs/_ext/source_index.py) regenerates `docs/_generated/*.rst` at Sphinx startup from Python ASTs and signatures in `agent/`, `compiler/`, and `verification/` (`tests/` is excluded), from `COMB_CELL_TYPES` and `DFF_CELL_TYPES` in `compiler/cell_registry.py`, and from `lean/lakefile.toml`, `lean/TheoremV.lean`, and `lean/TheoremV/**/*.lean`. Adding or renaming modules, cells, or Lean proofs updates the tables and API pages on the next build.
+- **Manual updates for architecture changes.** Update the Graphviz diagrams and notes in [`docs/architecture/`](docs/architecture/index.rst) or [`docs/lean/index.rst`](docs/lean/index.rst) when pipeline stages, dataflow, known divergences from `paper.pdf`, or code guards change.
+- **Automated verification.** Run the sync test and strict build locally. [`.github/workflows/docs.yml`](.github/workflows/docs.yml) runs the same checks whenever files under `docs/` change:
 
 ```bash
 uv run --group docs pytest -v tests/test_docs_index.py

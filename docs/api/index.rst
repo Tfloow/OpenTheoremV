@@ -1,10 +1,9 @@
-Python API Reference
+Python API reference
 ====================
 
-Complete API reference derived directly from Python ASTs and runtime signatures across
-``agent/``, ``compiler/``, and ``verification/``. (``tests/`` is intentionally excluded.)
+This section indexes every module in ``agent/``, ``compiler/``, and ``verification/`` using live Python ASTs and runtime signatures. ``tests/`` is excluded.
 
-Module Inventory
+Module inventory
 ----------------
 
 .. include:: ../_generated/python_inventory.rst
