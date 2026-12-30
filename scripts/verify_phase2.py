@@ -700,14 +700,11 @@ def main() -> int:
                 "(or use --backend agy / --backend agy-cli with `agy login`)."
             )
 
+    custom_log_path = Path(args.log_file) if args.log_file else None
     artifact_store: Optional[RunArtifactStore] = (
-        RunArtifactStore(BENCH_DIR / "runs", repo_root=REPO_ROOT) if is_live else None
+        RunArtifactStore(BENCH_DIR / "runs", repo_root=REPO_ROOT, log_path=custom_log_path) if is_live else None
     )
-    log_file_path = (
-        Path(args.log_file)
-        if args.log_file
-        else (artifact_store.log_path if artifact_store is not None else None)
-    )
+    log_file_path = artifact_store.log_path if artifact_store is not None else custom_log_path
 
     handlers: List[logging.Handler] = []
     fmt = logging.Formatter("[%(asctime)s] [%(name)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")

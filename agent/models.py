@@ -91,7 +91,7 @@ class ProofEdge:
     error_message: str = ""
     counterexample: Optional[Dict[str, int]] = None
     reused: bool = False
-    attempts: int = 1
+    attempts: int = 0
 
     @property
     def edge_key(self) -> str:

@@ -50,41 +50,93 @@ class TokenUsage:
         )
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})([a-zA-Z0-9_+-]*)[ \t]*$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*$")
+
+
+def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
+    """Scan line-anchored markdown fenced code blocks as `(tag_lower, body, is_closed)`.
+
+    Tracks nested tagged fences (e.g. a ```` ```lean ```` example inside a Lean
+    `/-! ... -/` docstring) so inner doc fences never truncate the outer block.
+    """
+    blocks: List[Tuple[str, str, bool]] = []
+    in_fence = False
+    fence_len = 0
+    fence_tag = ""
+    depth = 0
+    buf: List[str] = []
+
+    for line in text.splitlines():
+        if not in_fence:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                in_fence = True
+                fence_len = len(m.group(1))
+                fence_tag = m.group(2).lower()
+                depth = 1
+                buf = []
+        else:
+            m_close = _FENCE_CLOSE_RE.match(line)
+            if m_close and len(m_close.group(1)) >= fence_len:
+                depth -= 1
+                if depth == 0:
+                    blocks.append((fence_tag, "\n".join(buf), True))
+                    in_fence = False
+                    buf = []
+                else:
+                    buf.append(line)
+            else:
+                m_open = _FENCE_OPEN_RE.match(line)
+                if m_open and m_open.group(2):
+                    depth += 1
+                buf.append(line)
+
+    if in_fence:
+        blocks.append((fence_tag, "\n".join(buf), False))
+    return blocks
+
+
+def _lang_matches(tag: str, lang: str) -> bool:
+    if not lang:
+        return True
+    target = lang.lower()
+    if target == "lean":
+        return tag in ("lean", "lean4")
+    return tag == target
+
+
 def extract_code_block(text: str, lang: str = "lean", *, strict_lang: bool = False) -> str:
     """Extract the final fenced code block (preferring `lang`), falling back to raw text.
 
     Using the last matching block ensures multi-step agent turns (which may draft
     broken code, run `check_lean_candidate`, and then emit a fixed block) return
     the final verified code instead of an earlier draft. When `strict_lang=True`
-    and `lang` is set, only fences matching `lang` are accepted (preventing
-    non-Lean snippets such as `#print axioms`, Verilog, or prose from overwriting
-    `.lean` files). Returns `""` when nothing matches.
+    and `lang` is set, only closed fences matching `lang` are accepted (preventing
+    non-Lean snippets, truncated/unclosed fences with trailing prose, or earlier
+    drafts from overwriting `.lean` files). Returns `""` when nothing matches.
     """
     if not text or not text.strip():
         return ""
+    blocks = _scan_fenced_blocks(text)
     if lang:
-        lang_pat = f"(?:{re.escape(lang)}|lean4)" if lang.lower() == "lean" else re.escape(lang)
-        matches = re.findall(rf"```{lang_pat}[ \t]*\r?\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
-        if matches:
-            body = matches[-1].strip()
-            return body + "\n" if body else ""
+        matching = [b for b in blocks if _lang_matches(b[0], lang)]
         if strict_lang:
-            unclosed_lang = re.findall(
-                rf"^```{lang_pat}[ \t]*\r?\n(.*)$", text, re.MULTILINE | re.DOTALL | re.IGNORECASE
-            )
-            if unclosed_lang:
-                body = unclosed_lang[-1].strip()
-                return body + "\n" if body else ""
-            return ""
-    matches = re.findall(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)```", text, re.DOTALL)
-    if matches:
-        body = matches[-1].strip()
-        return body + "\n" if body else ""
-    # Unclosed line-leading fence: strip the language info string and return body.
-    unclosed = re.findall(r"^```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*)$", text, re.MULTILINE | re.DOTALL)
-    if unclosed:
-        body = unclosed[-1].strip()
-        return body + "\n" if body else ""
+            if not matching:
+                return ""
+            _, body, is_closed = matching[-1]
+            if not is_closed:
+                return ""
+            stripped = body.strip()
+            return stripped + "\n" if stripped else ""
+        if matching:
+            _, body, _ = matching[-1]
+            stripped = body.strip()
+            return stripped + "\n" if stripped else ""
+    if blocks:
+        _, body, _ = blocks[-1]
+        stripped = body.strip()
+        return stripped + "\n" if stripped else ""
     return text.strip() + "\n"
 
 
@@ -113,9 +165,31 @@ RTL_PATCH_JSON_SCHEMA: Dict[str, Any] = {
 }
 
 
-def build_prover_json_schema(operand_names: Sequence[str]) -> Dict[str, Any]:
+def _normalize_operand_bounds(operands: Sequence[Any]) -> Tuple[List[str], Dict[str, int]]:
+    """Extract operand names and optional unsigned bitvector upper bounds (`2^width - 1`)."""
+    names: List[str] = []
+    max_vals: Dict[str, int] = {}
+    for item in operands:
+        if isinstance(item, str):
+            names.append(item)
+        else:
+            name = str(getattr(item, "name"))
+            names.append(name)
+            width = getattr(item, "width", None)
+            if isinstance(width, int) and width > 0:
+                max_vals[name] = (1 << width) - 1
+    return names, max_vals
+
+
+def build_prover_json_schema(operand_specs: Sequence[Any]) -> Dict[str, Any]:
     """JSON schema enforcing structured prover output (`proof` | `counterexample` | `error`)."""
-    cex_props = {name: {"type": "integer"} for name in operand_names}
+    operand_names, max_vals = _normalize_operand_bounds(operand_specs)
+    cex_props: Dict[str, Any] = {}
+    for name in operand_names:
+        prop: Dict[str, Any] = {"type": "integer", "minimum": 0}
+        if name in max_vals:
+            prop["maximum"] = max_vals[name]
+        cex_props[name] = prop
     cex_obj: Dict[str, Any] = {
         "type": "object",
         "properties": cex_props,
@@ -135,21 +209,72 @@ def build_prover_json_schema(operand_names: Sequence[str]) -> Dict[str, Any]:
     }
 
 
-_BARE_LEAN_START_RE = re.compile(
-    r"^\s*(?:/-|--|import\s+|namespace\s+|section\s+|set_option\s+|open\s+|def\s+|theorem\s+|lemma\s+|private\s+|@\[)",
+_NON_LEAN_LANG_RE = re.compile(
+    r"(?im)^[ \t]*(?:"
+    r"library[ \t]+ieee\b|"
+    r"entity[ \t]+\w+[ \t]+is\b|"
+    r"architecture[ \t]+\w+[ \t]+of\b|"
+    r"module[ \t]+\w+|"
+    r"endmodule\b|"
+    r"always_ff\b|"
+    r"always_comb\b|"
+    r"def[ \t]+[A-Za-z_]\w*[ \t]*\([^)]*\)[ \t]*:"
+    r")"
 )
+_LEAN_DECL_WITH_DEF_RE = re.compile(
+    r"(?m)^[ \t]*(?:(?:private|protected|noncomputable|partial|unsafe)[ \t]+)*"
+    r"(?:theorem|lemma|def|abbrev|instance|example)\b"
+)
+_LEAN_STRUCT_RE = re.compile(
+    r"(?m)^[ \t]*(?:(?:private|protected)[ \t]+)*(?:structure|inductive|class)[ \t]+[A-Z][A-Za-z0-9_]*\b"
+)
+_LEAN_IMPORT_RE = re.compile(r"(?m)^[ \t]*import[ \t]+[A-Z][A-Za-z0-9_.]*[ \t]*$")
+_LEAN_NS_RE = re.compile(r"(?m)^[ \t]*namespace[ \t]+[A-Z][A-Za-z0-9_.]*[ \t]*$")
+_LEAN_SET_OPTION_RE = re.compile(r"(?m)^[ \t]*set_option[ \t]+[A-Za-z][A-Za-z0-9_.]*[ \t]+")
+_LEAN_PRINT_AXIOMS_RE = re.compile(r"(?m)^[ \t]*#print[ \t]+axioms[ \t]+[A-Za-z][A-Za-z0-9_.]*")
+
+
+def _looks_like_lean_code(text: str) -> bool:
+    """Return True only when `text` looks like real Lean 4 source, not prose/VHDL/Verilog/Python."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    first_line = stripped.splitlines()[0].strip()
+    if re.match(r"^-{3,}$", first_line):
+        return False
+    if _NON_LEAN_LANG_RE.search(stripped):
+        return False
+    has_decl = bool(_LEAN_DECL_WITH_DEF_RE.search(stripped) and ":=" in stripped)
+    return (
+        has_decl
+        or bool(_LEAN_STRUCT_RE.search(stripped))
+        or bool(_LEAN_IMPORT_RE.search(stripped))
+        or bool(_LEAN_NS_RE.search(stripped))
+        or bool(_LEAN_SET_OPTION_RE.search(stripped))
+        or bool(_LEAN_PRINT_AXIOMS_RE.search(stripped))
+    )
 
 
 def _looks_like_bare_lean(text: str) -> bool:
-    return bool(_BARE_LEAN_START_RE.match(text))
+    return _looks_like_lean_code(text)
 
 
 def _try_parse_json_object(raw: str) -> Optional[Dict[str, Any]]:
     stripped = raw.strip()
     if not stripped:
         return None
-    for candidate in (stripped, extract_code_block(stripped, "json", strict_lang=True).strip()):
-        if not candidate or not candidate.startswith("{"):
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    for tag, body, is_closed in reversed(_scan_fenced_blocks(stripped)):
+        if not is_closed or tag not in ("json", ""):
+            continue
+        candidate = body.strip()
+        if not candidate.startswith("{"):
             continue
         try:
             obj = json.loads(candidate)
@@ -164,24 +289,30 @@ def _unwrap_lean_field(code: str) -> str:
     stripped = code.strip()
     if not stripped:
         return ""
+    if stripped.startswith("```"):
+        fenced = extract_code_block(stripped, "lean", strict_lang=True)
+        return fenced if (fenced and _looks_like_lean_code(fenced)) else ""
+    if _looks_like_lean_code(stripped):
+        return stripped + "\n"
     if "```" in stripped:
         fenced = extract_code_block(stripped, "lean", strict_lang=True)
-        if fenced:
-            return fenced
-    return stripped + "\n"
+        return fenced if (fenced and _looks_like_lean_code(fenced)) else ""
+    return ""
 
 
 def parse_prover_response(
     raw: str,
-    operand_names: Sequence[str],
+    operand_specs: Sequence[Any],
     *,
     conversation_id: Optional[str] = None,
 ) -> ProverResponse:
     """Parse structured JSON or strict ```lean``` prover output into `ProverResponse`.
 
-    Rejects prose summaries, `#print axioms` snippets, and non-Lean code blocks
-    instead of letting them overwrite `.lean` proof files.
+    Rejects prose summaries, `#print axioms` snippets, non-Lean code blocks,
+    non-string `lean_code`, and out-of-range counterexample operands instead of
+    letting them overwrite `.lean` proof files or trigger false bug reports.
     """
+    operand_names, max_vals = _normalize_operand_bounds(operand_specs)
     obj = _try_parse_json_object(raw)
     if obj is not None and obj.get("status") in ("proof", "counterexample", "error"):
         status = str(obj["status"])
@@ -190,27 +321,45 @@ def parse_prover_response(
             cex_raw = obj.get("counterexample")
             if isinstance(cex_raw, dict):
                 cex: Dict[str, int] = {}
-                valid = True
+                invalid_reason: Optional[str] = None
                 for name in operand_names:
                     val = cex_raw.get(name)
                     if isinstance(val, bool) or not isinstance(val, int):
-                        valid = False
+                        invalid_reason = f"non-integer operand {name!r}={val!r}"
+                        break
+                    if val < 0:
+                        invalid_reason = f"negative operand {name}={val}"
+                        break
+                    if name in max_vals and val > max_vals[name]:
+                        invalid_reason = f"operand {name}={val} exceeds max {max_vals[name]}"
                         break
                     cex[name] = val
-                if valid and (not operand_names or len(cex) == len(operand_names)):
+                if invalid_reason is None and (not operand_names or len(cex) == len(operand_names)):
                     return ProverResponse(
                         status="counterexample",
                         counterexample=cex,
                         summary=summary,
                         conversation_id=conversation_id,
                     )
+                return ProverResponse(
+                    status="error",
+                    summary=f"Prover reported invalid counterexample ({invalid_reason}): {summary}",
+                    conversation_id=conversation_id,
+                )
             return ProverResponse(
                 status="error",
                 summary=f"Prover reported counterexample without valid integer operands {list(operand_names)}: {summary}",
                 conversation_id=conversation_id,
             )
         if status == "proof":
-            lean_code = _unwrap_lean_field(str(obj.get("lean_code") or ""))
+            raw_lc = obj.get("lean_code")
+            if not isinstance(raw_lc, str):
+                return ProverResponse(
+                    status="error",
+                    summary=f"Prover reported status=proof with non-string lean_code ({type(raw_lc).__name__}): {summary}",
+                    conversation_id=conversation_id,
+                )
+            lean_code = _unwrap_lean_field(raw_lc)
             if lean_code:
                 return ProverResponse(
                     status="proof",
@@ -220,7 +369,7 @@ def parse_prover_response(
                 )
             return ProverResponse(
                 status="error",
-                summary=f"Prover reported status=proof with empty lean_code: {summary}",
+                summary=f"Prover reported status=proof with empty or non-Lean lean_code: {summary}",
                 conversation_id=conversation_id,
             )
         return ProverResponse(
@@ -230,7 +379,7 @@ def parse_prover_response(
         )
 
     strict_lean = extract_code_block(raw, "lean", strict_lang=True)
-    if strict_lean:
+    if strict_lean and _looks_like_lean_code(strict_lean):
         return ProverResponse(status="proof", lean_code=strict_lean, conversation_id=conversation_id)
 
     if _looks_like_bare_lean(raw):
@@ -246,10 +395,13 @@ def parse_prover_response(
 def parse_lean_module_response(raw: str) -> str:
     """Parse structured JSON or strict ```lean``` IR module output (never raw prose)."""
     obj = _try_parse_json_object(raw)
-    if obj is not None and isinstance(obj.get("lean_code"), str):
-        return _unwrap_lean_field(obj["lean_code"])
+    if obj is not None:
+        raw_lc = obj.get("lean_code")
+        if isinstance(raw_lc, str):
+            return _unwrap_lean_field(raw_lc)
+        return ""
     strict_lean = extract_code_block(raw, "lean", strict_lang=True)
-    if strict_lean:
+    if strict_lean and _looks_like_lean_code(strict_lean):
         return strict_lean
     if _looks_like_bare_lean(raw):
         return raw.strip() + "\n"
@@ -257,12 +409,28 @@ def parse_lean_module_response(raw: str) -> str:
 
 
 def parse_rtl_patch_response(raw: str) -> str:
-    """Parse structured JSON or fenced RTL patch output."""
+    """Parse structured JSON or fenced RTL patch output (never raw JSON or prose refusals)."""
     obj = _try_parse_json_object(raw)
-    if obj is not None and isinstance(obj.get("rtl_code"), str):
-        code = obj["rtl_code"].strip()
-        return code + "\n" if code else ""
-    return extract_code_block(raw, "")
+    if obj is not None:
+        rtl_val = obj.get("rtl_code")
+        if not isinstance(rtl_val, str):
+            return ""
+        code = rtl_val.strip()
+        if not code:
+            return ""
+        if code.startswith("```"):
+            blocks = _scan_fenced_blocks(code)
+            if blocks:
+                body = blocks[-1][1].strip()
+                return body + "\n" if body else ""
+            return ""
+        return code + "\n"
+    blocks = _scan_fenced_blocks(raw)
+    closed = [b for b in blocks if b[2]]
+    if closed:
+        body = closed[-1][1].strip()
+        return body + "\n" if body else ""
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +584,19 @@ def build_diagnose_and_patch_prompt(
     task: VerificationTask,
     bug: BugConfirmationResult,
     rtl_source: str,
+    *,
+    structured_json: bool = False,
 ) -> str:
+    output_instruction = (
+        "Return ONLY a JSON object with keys `rtl_code` (the complete repaired RTL source as plain code "
+        "with NO markdown code fences) and `summary`."
+        if structured_json
+        else "Return the complete repaired RTL source inside a single fenced code block."
+    )
     return (
         f"Confirmed RTL bug in `{task.top}`:\n"
         f"Inputs: {bug.trigger_inputs}\nRTL: {bug.rtl_outputs}\nREF: {bug.ref_outputs}\n"
-        f"Return the complete repaired RTL source inside a single fenced code block.\n"
+        f"{output_instruction}\n"
         f"```\n{rtl_source}\n```\n"
     )
 
@@ -521,6 +697,7 @@ class AgentSession(Protocol):
         *,
         feedback: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
         """Synthesize a complete Lean 4 proof (or counterexample) for `lhs ≡ rhs` in an isolated prover."""
         ...
@@ -619,18 +796,17 @@ class _FallbackSession:
         *,
         feedback: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
-        if feedback is None and conversation_id is None:
+        if feedback is None and conversation_id is None and attempt == 1:
             return await self._call("prove_edge", task, lhs, rhs, edge)
-        return await self._call(
-            "prove_edge",
-            task,
-            lhs,
-            rhs,
-            edge,
-            feedback=feedback,
-            conversation_id=conversation_id,
-        )
+        kwargs: Dict[str, Any] = {}
+        if feedback is not None or conversation_id is not None:
+            kwargs["feedback"] = feedback
+            kwargs["conversation_id"] = conversation_id
+        if attempt != 1:
+            kwargs["attempt"] = attempt
+        return await self._call("prove_edge", task, lhs, rhs, edge, **kwargs)
 
     async def diagnose_and_patch(
         self, task: VerificationTask, bug: BugConfirmationResult, rtl_source: str
@@ -730,6 +906,7 @@ class _ScriptedSession:
         *,
         feedback: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
         res = self._b._prove_fn(task, lhs, rhs, edge)
         if isinstance(res, ProverResponse):

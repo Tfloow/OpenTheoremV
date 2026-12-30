@@ -333,7 +333,7 @@ class TheoremVOrchestrator:
             samples=[cex_inputs],
             timeout_s=self.edge_timeout_s,
         )
-        return not check.passed
+        return bool(not check.passed and check.mismatches > 0)
 
     def _audit_composed_module(self, mod_name: str, proof_files: Sequence[Path]) -> dict:
         """Kernel-audit the composed proof and all edge proof files for zero sorry/custom axioms."""
@@ -510,6 +510,9 @@ class TheoremVOrchestrator:
                                 else {}
                             )
                             fb = fres.error or f"Diff filter mismatch on {edge.edge_key}: {fres.first_counterexample}"
+                            edge.status = "counterexample" if cex else "error"
+                            edge.counterexample = cex or None
+                            edge.error_message = fb
                             filter_failure = (edge, cex, fb)
                             break
                         edge.status = "filtered"
@@ -721,6 +724,26 @@ class TheoremVOrchestrator:
                 audit_report=None,
                 metrics=metrics,
                 error=f"Timeout: {exc}",
+            )
+        except RuntimeError as exc:
+            # Stage 1 soundness gate failures must propagate; Stage 2/3 planner or build
+            # failures return a structured failing report so artifacts are always persisted.
+            if "Translator soundness gate failed" in str(exc):
+                raise
+            logger.error("[%s] Verification failed: %s", task.task_id, exc)
+            metrics.proof_status = "ERROR"
+            metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
+            return VerificationReport(
+                task_id=task.task_id,
+                top=task.top,
+                passed=False,
+                end_to_end_theorem=None,
+                ir_chain=[n.node_id for n in chain] if "chain" in locals() else ["DUV", "REF"],
+                edge_summaries=_summarize_edges(last_edges) if "last_edges" in locals() else [],
+                repair_events=repair_events,
+                audit_report=None,
+                metrics=metrics,
+                error=str(exc),
             )
         finally:
             if temp_rtl_ctx is not None:

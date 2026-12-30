@@ -1146,3 +1146,272 @@ def test_orchestrator_summarize_edges_reports_failed_edges():
     assert summaries[0]["edge"] == "DUV_eq_IR1" and summaries[0]["status"] == "error" and summaries[0]["attempts"] == 3
     assert "unsolved goals" in summaries[0]["error_message"]
     assert summaries[1]["edge"] == "IR1_eq_REF" and summaries[1]["status"] == "proved" and summaries[1]["reused"] is True
+
+
+def test_prover_schema_and_parser_hardening_regressions():
+    import json
+    from agent.agy_cli_backend import parse_agy_cli_output
+    from agent.llm_backend import (
+        build_diagnose_and_patch_prompt,
+        build_prover_json_schema,
+        extract_code_block,
+        parse_lean_module_response,
+        parse_prover_response,
+        parse_rtl_patch_response,
+    )
+    from agent.models import BugConfirmationResult
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    op_ports = task.protocol.operand_ports
+
+    # 1. Counterexample schema & parser enforce bitvector bounds [0, 2^width - 1]
+    schema = build_prover_json_schema(op_ports)
+    cex_props = schema["properties"]["counterexample"]["anyOf"][1]["properties"]
+    assert cex_props["a"] == {"type": "integer", "minimum": 0, "maximum": 255}
+    assert cex_props["b"] == {"type": "integer", "minimum": 0, "maximum": 255}
+    for bad_cex in ({"a": -1, "b": 1}, {"a": 256, "b": 1}):
+        raw = json.dumps({"status": "counterexample", "lean_code": "", "counterexample": bad_cex, "summary": "oob"})
+        assert parse_prover_response(raw, op_ports).status == "error"
+    ok_cex = json.dumps({"status": "counterexample", "lean_code": "", "counterexample": {"a": 255, "b": 0}, "summary": "ok"})
+    assert parse_prover_response(ok_cex, op_ports).counterexample == {"a": 255, "b": 0}
+
+    # 2. Stage 3 RTL patch prompt/schema alignment & parser hygiene
+    rtl_src = task.rtl_files[0].read_text(encoding="utf-8")
+    bug = BugConfirmationResult(True, task.top, "verilator", {"a": 1, "b": 2}, {"product": 3}, {"product": 2}, 0.1)
+    assert "NO markdown code fences" in build_diagnose_and_patch_prompt(task, bug, rtl_src, structured_json=True)
+    fenced_rtl_json = json.dumps({"rtl_code": "```verilog\nmodule m; endmodule\n```", "summary": "fixed"})
+    assert parse_rtl_patch_response(fenced_rtl_json) == "module m; endmodule\n"
+    assert parse_rtl_patch_response(json.dumps({"rtl_code": None, "summary": "nope"})) == ""
+    assert parse_rtl_patch_response("I cannot safely patch this RTL.") == ""
+
+    # 3. Docstring ```lean``` fences preserved; non-Lean/empty/prose JSON lean_code rejected
+    doc_lean = "import TheoremV.Ref.ShiftAddMul\n/-!\n```lean\n#eval 1\n```\n-/\ntheorem t : True := trivial\n"
+    doc_json = json.dumps({"status": "proof", "lean_code": doc_lean, "counterexample": None, "summary": "ok"})
+    assert parse_prover_response(doc_json, op_ports).lean_code == doc_lean
+    assert parse_prover_response("```lean\n" + doc_lean + "```", op_ports).lean_code == doc_lean
+    for bad_lc in (
+        "```verilog\nmodule m; endmodule\n```",
+        "Here is the code:\n```verilog\nmodule m; endmodule\n```",
+        "```\n'Foo.thm' depends on axioms: [propext]\n```",
+        "```lean\n   \n```",
+        "Verified cleanly with zero sorry.",
+        12345,
+        True,
+        ["x"],
+        {"a": 1},
+    ):
+        raw = json.dumps({"status": "proof", "lean_code": bad_lc, "counterexample": None, "summary": "bad"})
+        assert parse_prover_response(raw, op_ports).status == "error"
+
+    # Unclosed trailing fence & earlier draft rejected in strict_lang mode
+    two_fences = "```lean\ntheorem draft : True := sorry\n```\n```lean\ntheorem final : True := trivial\n"
+    assert extract_code_block(two_fences, "lean", strict_lang=True) == ""
+    assert extract_code_block("```lean\ntheorem t : True := trivial\n\nI verified it.\n", "lean", strict_lang=True) == ""
+
+    # Fenced JSON with inline triple backticks & untagged JSON fence
+    cex_ticks = '```json\n{"status":"counterexample","lean_code":"","counterexample":{"a":173,"b":222},"summary":"using ```bv_decide```"}\n```'
+    assert parse_prover_response(cex_ticks, op_ports).counterexample == {"a": 173, "b": 222}
+    untagged_cex = '```\n{"status":"counterexample","lean_code":"","counterexample":{"a":173,"b":222},"summary":"bug"}\n```'
+    assert parse_prover_response(untagged_cex, op_ports).counterexample == {"a": 173, "b": 222}
+
+    # 4. Bare Lean detector rejects VHDL, Markdown ---, Python, and English prose
+    vhdl_src = Path("benchmarks/phase2/shift_add_mul_vhdl.vhd").read_text(encoding="utf-8")
+    for non_lean in (
+        vhdl_src,
+        "---\nVerified cleanly! Zero sorry.",
+        "import json\ndef eval(a, b): return a * b",
+        "open question: the RTL seems wrong",
+        "theorem duv_eq_ir1 could not be proved because of an RTL bug.",
+    ):
+        assert parse_prover_response(non_lean, op_ports).status == "error"
+        assert parse_lean_module_response(non_lean) == ""
+
+    # 5. CLI dict response serialized as valid JSON
+    cli_dict_out = json.dumps(
+        {
+            "event": "result",
+            "conversation_id": "c1",
+            "result": {"response": {"status": "proof", "lean_code": "theorem t : True := trivial", "counterexample": None, "summary": "ok"}},
+        }
+    )
+    txt, cid, _ = parse_agy_cli_output(cli_dict_out)
+    assert cid == "c1"
+    assert parse_prover_response(txt, op_ports).status == "proof"
+
+
+def test_prover_typeerror_and_cancel_cleanup_and_traces_and_artifacts():
+    import asyncio
+    import json
+    import subprocess
+    import tempfile
+    from unittest.mock import patch
+    from google.antigravity.types import StopReason
+    from agent.agy_backend import AGYConfig, AntigravitySDKBackend
+    from agent.agy_cli_backend import AGYCLIConfig, AntigravityCLIBackend
+    from agent.llm_backend import ScriptedBackend, TokenUsage
+    from agent.models import BugConfirmationResult, FilterResult, IRNode, ProverResponse
+    from agent.orchestrator import TheoremVOrchestrator
+    from agent.run_artifacts import RunArtifactStore
+    from agent.subagent_prover import prove_edges_parallel
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval", "def eval := 0")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval", "def eval := 1")
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+
+    # RunArtifactStore: same-second isolation + custom log_path in manifest
+    with tempfile.TemporaryDirectory() as td:
+        runs_root = Path(td) / "runs"
+        custom_log = Path(td) / "custom.log"
+        s1 = RunArtifactStore(runs_root, repo_root=Path(td), log_path=custom_log)
+        s2 = RunArtifactStore(runs_root, repo_root=Path(td))
+        assert s1.run_dir != s2.run_dir
+        assert s1.manifest_metadata()["log_file"] == str(custom_log)
+
+    async def _run():
+        # 1. Real TypeError inside prove_edge is preserved (not swallowed as retry-unsupported)
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "lean"
+            ld.mkdir()
+
+            class BuggySession:
+                async def prove_edge(self, task, lhs, rhs, edge, *, feedback=None, conversation_id=None):
+                    raise TypeError("real bug inside prove_edge")
+
+            res, _ = await prove_edges_parallel(
+                task, {"DUV": duv, "IR1": ir1}, [edge], BuggySession(), ld, {}, timeout_s=5.0, max_edge_retries=2
+            )
+            assert res[0].status == "error"
+            assert res[0].attempts == 1
+            assert "real bug inside prove_edge" in res[0].error_message
+
+        # 2. CancelledError between retries removes broken .lean draft
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "lean"
+            ld.mkdir()
+            started = asyncio.Event()
+
+            class SlowRetrySession:
+                def __init__(self):
+                    self.n = 0
+
+                async def prove_edge(self, task, lhs, rhs, edge, *, feedback=None, conversation_id=None, attempt=1):
+                    self.n += 1
+                    if self.n == 1:
+                        return ProverResponse(status="proof", lean_code="theorem broken : False := by rfl\n"), TokenUsage()
+                    started.set()
+                    await asyncio.sleep(10)
+                    return ProverResponse(status="proof", lean_code="theorem ok : True := trivial\n"), TokenUsage()
+
+            with patch("agent.subagent_prover._run_subprocess", return_value=subprocess.CompletedProcess([], 1, "", "error: unsolved goals")):
+                t = asyncio.create_task(
+                    prove_edges_parallel(task, {"DUV": duv, "IR1": ir1}, [edge], SlowRetrySession(), ld, {}, timeout_s=5.0, max_edge_retries=2)
+                )
+                await started.wait()
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            assert not ld.joinpath(*edge.lean_module.split(".")).with_suffix(".lean").exists()
+
+        # 3. SDK & CLI traces record exceptions, parse errors, retry attempt numbers, and extracted_code
+        with tempfile.TemporaryDirectory() as td:
+            store = RunArtifactStore(Path(td) / "runs", repo_root=Path(td), run_id="sdk_trace")
+            mode = ["budget"]
+
+            class FakeResp:
+                def __init__(self, body, sr=None):
+                    self._body = body
+                    self.stop_reason = sr
+                    self.usage_metadata = None
+
+                async def text(self):
+                    return self._body
+
+            class FakeAgent:
+                def __init__(self, cfg):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return None
+
+                async def chat(self, prompt):
+                    if mode[0] == "budget":
+                        return FakeResp("partial", StopReason.MAX_MODEL_CALLS_EXCEEDED)
+                    return FakeResp("Sorry, no Lean.")
+
+            sdk = AntigravitySDKBackend(AGYConfig(), agent_factory=FakeAgent, artifact_store=store)
+            async with sdk.open_session(task, Path(td) / "lean") as sess:
+                try:
+                    await sess.propose_ir_chain(task, duv, ref)
+                except RuntimeError:
+                    pass
+                mode[0] = "prose"
+                try:
+                    await sess.propose_ir_chain(task, duv, ref)
+                except RuntimeError:
+                    pass
+            traces = [json.loads(ln) for ln in store.traces_path.read_text(encoding="utf-8").splitlines()]
+            assert len(traces) == 2
+            assert traces[0]["status"] == "error" and "MAX_MODEL_CALLS_EXCEEDED" in traces[0]["error"]
+            assert traces[1]["status"] == "error" and "no valid Lean module" in traces[1]["error"]
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RunArtifactStore(Path(td) / "runs", repo_root=Path(td), run_id="cli_trace")
+            n = [0]
+
+            async def fake_runner(cmd, cwd, timeout_s):
+                n[0] += 1
+                body = "Just prose" if n[0] == 1 else json.dumps({"status": "proof", "lean_code": "theorem t : True := trivial", "counterexample": None, "summary": "ok"})
+                return 0, json.dumps({"conversation_id": "cid-1", "response": body, "usage": {"input_tokens": 5}}), ""
+
+            cli = AntigravityCLIBackend(AGYCLIConfig(), runner=fake_runner, artifact_store=store)
+            async with cli.open_session(task, Path(td) / "lean") as sess:
+                try:
+                    await sess.propose_ir_chain(task, duv, ref)
+                except RuntimeError:
+                    pass
+                await sess.prove_edge(task, duv, ref, edge, attempt=1)
+                await sess.prove_edge(task, duv, ref, edge, feedback="err", conversation_id="cid-1", attempt=2)
+            traces = [json.loads(ln) for ln in store.traces_path.read_text(encoding="utf-8").splitlines()]
+            assert traces[0]["status"] == "error" and traces[0]["error"]
+            assert traces[1]["attempt"] == 1 and "theorem t" in traces[1]["extracted_code"]
+            assert traces[2]["attempt"] == 2 and "theorem t" in traces[2]["extracted_code"]
+
+        # 4. Orchestrator: diff-filter edge_summaries, triage filter crash != bug, planner RuntimeError -> report
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "lean"
+            ld.mkdir()
+            orch = TheoremVOrchestrator(ScriptedBackend(propose_fn=lambda t, d, r: [ir1], prove_fn=lambda t, l, r, e: "theorem t : True := trivial\n"), ld, max_ir_iters=2)
+            crash_filter = FilterResult("DUV_eq_REF", False, 0, 0, 0.01, None, "filter crashed")
+            with patch("agent.orchestrator.run_lean_diff_filter", return_value=crash_filter):
+                assert orch._triage_counterexample(task, duv, ref, {"a": 1, "b": 2}) is False
+
+            bug_filter = FilterResult("DUV_eq_IR1", False, 256, 1, 0.1, {"inputs": {"a": 1, "b": 2}}, "Diff filter mismatch")
+            with patch("agent.orchestrator._lake_build_module", return_value=0.01), \
+                 patch.object(orch, "_compile_and_validate_duv", return_value=duv), \
+                 patch("agent.orchestrator.run_lean_diff_filter", return_value=bug_filter), \
+                 patch("agent.orchestrator.confirm_bug_in_sim", return_value=BugConfirmationResult(True, task.top, "verilator", {"a": 1, "b": 2}, {"product": 9}, {"product": 2}, 0.1)):
+                rep = await orch.verify_async(task, enable_repair=False)
+                assert rep.edge_summaries[0]["status"] == "counterexample"
+                assert rep.edge_summaries[0]["attempts"] == 0
+                assert "Diff filter mismatch" in rep.edge_summaries[0]["error_message"]
+                assert rep.edge_summaries[1]["attempts"] == 0
+
+            async def bad_planner(cmd, cwd, timeout_s):
+                return 0, json.dumps({"conversation_id": "c1", "response": "Verified cleanly!"}), ""
+
+            orch_cli = TheoremVOrchestrator(AntigravityCLIBackend(AGYCLIConfig(), runner=bad_planner), ld, max_ir_iters=2)
+            with patch("agent.orchestrator._lake_build_module", return_value=0.01), \
+                 patch.object(orch_cli, "_compile_and_validate_duv", return_value=duv):
+                rep2 = await orch_cli.verify_async(task, enable_repair=False)
+                assert not rep2.passed
+                assert rep2.metrics.proof_status == "ERROR"
+                assert "no valid Lean module" in (rep2.error or "")
+
+    asyncio.run(_run())

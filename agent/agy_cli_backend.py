@@ -158,22 +158,32 @@ def parse_agy_cli_output(stdout: str) -> Tuple[str, Optional[str], TokenUsage]:
     result_val = payload.get("result")
     if isinstance(result_val, dict):
         result_obj = result_val
-        text = str(
+        raw_text_val = (
             result_obj.get("response")
-            or result_obj.get("text")
-            or result_obj.get("content")
-            or payload.get("response")
-            or ""
+            if result_obj.get("response") is not None
+            else result_obj.get("text")
+            if result_obj.get("text") is not None
+            else result_obj.get("content")
+            if result_obj.get("content") is not None
+            else payload.get("response")
         )
     else:
         result_obj = payload
-        text = str(
+        raw_text_val = (
             payload.get("response")
-            or payload.get("text")
-            or payload.get("content")
-            or (result_val if isinstance(result_val, str) else "")
-            or ""
+            if payload.get("response") is not None
+            else payload.get("text")
+            if payload.get("text") is not None
+            else payload.get("content")
+            if payload.get("content") is not None
+            else (result_val if isinstance(result_val, str) else None)
         )
+    if isinstance(raw_text_val, (dict, list)):
+        text = json.dumps(raw_text_val, ensure_ascii=False)
+    elif raw_text_val is None:
+        text = ""
+    else:
+        text = str(raw_text_val)
     conv_id = result_obj.get("conversation_id") or payload.get("conversation_id")
     conv_id_str = str(conv_id) if conv_id else None
 
@@ -411,7 +421,7 @@ class _AGYCLISession:
         conversation_id_override: Optional[str] = None,
         json_schema: Optional[Dict[str, Any]] = None,
         attempt: int = 1,
-    ) -> Tuple[str, Optional[str], TokenUsage]:
+    ) -> Tuple[str, Optional[str], TokenUsage, float]:
         conv_id = self._planner_conversation_id if is_planner else conversation_id_override
         role = "planner" if is_planner else "prover"
         model_slug = normalize_cli_model(model, effort=self._config.effort)
@@ -515,18 +525,7 @@ class _AGYCLISession:
                 error="Antigravity CLI returned an empty response.",
             )
             raise RuntimeError("Antigravity CLI returned an empty response.")
-        self._record_trace(
-            role=role,
-            action=action,
-            model=model_slug,
-            conversation_id=effective_conv_id,
-            attempt=attempt,
-            elapsed_s=time.perf_counter() - t0,
-            status="ok",
-            usage=usage,
-            raw_response=text,
-        )
-        return text, effective_conv_id, usage
+        return text, effective_conv_id, usage, time.perf_counter() - t0
 
     async def propose_ir_chain(
         self,
@@ -537,16 +536,43 @@ class _AGYCLISession:
         prompt = build_propose_ir_prompt(
             task, duv_node, ref_node, mention_check_tool=False, forbid_canonical_writes=True
         )
-        raw, _, usage = await self._invoke(
+        action = f"propose_ir({task.top})"
+        model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
+        raw, conv_id, usage, elapsed_s = await self._invoke(
             model=self._config.planner_model,
             prompt=prompt,
             is_planner=True,
-            action=f"propose_ir({task.top})",
+            action=action,
             json_schema=LEAN_MODULE_JSON_SCHEMA,
         )
         code = parse_lean_module_response(raw)
         if not code:
-            raise RuntimeError("Antigravity CLI planner returned no valid Lean module for IR1.")
+            err = "Antigravity CLI planner returned no valid Lean module for IR1."
+            self._record_trace(
+                role="planner",
+                action=action,
+                model=model_slug,
+                conversation_id=conv_id,
+                attempt=1,
+                elapsed_s=elapsed_s,
+                status="error",
+                usage=usage,
+                raw_response=raw,
+                error=err,
+            )
+            raise RuntimeError(err)
+        self._record_trace(
+            role="planner",
+            action=action,
+            model=model_slug,
+            conversation_id=conv_id,
+            attempt=1,
+            elapsed_s=elapsed_s,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+            extracted_code=code,
+        )
         return [make_proposed_ir1(task, code, "AGY CLI-proposed Speculated IR")], usage
 
     async def revise_ir(
@@ -560,16 +586,43 @@ class _AGYCLISession:
         if target is None:
             return chain, TokenUsage()
         prompt = build_revise_ir_prompt(target, feedback, mention_check_tool=False, forbid_canonical_writes=True)
-        raw, _, usage = await self._invoke(
+        action = f"revise_ir({target.node_id})"
+        model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
+        raw, conv_id, usage, elapsed_s = await self._invoke(
             model=self._config.planner_model,
             prompt=prompt,
             is_planner=True,
-            action=f"revise_ir({target.node_id})",
+            action=action,
             json_schema=LEAN_MODULE_JSON_SCHEMA,
         )
         code = parse_lean_module_response(raw)
         if not code:
-            raise RuntimeError(f"Antigravity CLI planner returned no valid Lean module revising {target.node_id}.")
+            err = f"Antigravity CLI planner returned no valid Lean module revising {target.node_id}."
+            self._record_trace(
+                role="planner",
+                action=action,
+                model=model_slug,
+                conversation_id=conv_id,
+                attempt=1,
+                elapsed_s=elapsed_s,
+                status="error",
+                usage=usage,
+                raw_response=raw,
+                error=err,
+            )
+            raise RuntimeError(err)
+        self._record_trace(
+            role="planner",
+            action=action,
+            model=model_slug,
+            conversation_id=conv_id,
+            attempt=1,
+            elapsed_s=elapsed_s,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+            extracted_code=code,
+        )
         return replace_ir_in_chain(chain, target, code), usage
 
     async def subdivide_edge(
@@ -585,16 +638,43 @@ class _AGYCLISession:
         prompt = build_subdivide_edge_prompt(
             task, lhs, rhs, new_id, timeout_report, mention_check_tool=False, forbid_canonical_writes=True
         )
-        raw, _, usage = await self._invoke(
+        action = f"subdivide({timed_out_edge.edge_key}->{new_id})"
+        model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
+        raw, conv_id, usage, elapsed_s = await self._invoke(
             model=self._config.planner_model,
             prompt=prompt,
             is_planner=True,
-            action=f"subdivide({timed_out_edge.edge_key}->{new_id})",
+            action=action,
             json_schema=LEAN_MODULE_JSON_SCHEMA,
         )
         code = parse_lean_module_response(raw)
         if not code:
-            raise RuntimeError(f"Antigravity CLI planner returned no valid Lean module for {new_id}.")
+            err = f"Antigravity CLI planner returned no valid Lean module for {new_id}."
+            self._record_trace(
+                role="planner",
+                action=action,
+                model=model_slug,
+                conversation_id=conv_id,
+                attempt=1,
+                elapsed_s=elapsed_s,
+                status="error",
+                usage=usage,
+                raw_response=raw,
+                error=err,
+            )
+            raise RuntimeError(err)
+        self._record_trace(
+            role="planner",
+            action=action,
+            model=model_slug,
+            conversation_id=conv_id,
+            attempt=1,
+            elapsed_s=elapsed_s,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+            extracted_code=code,
+        )
         return insert_subdivided_ir(task, chain, lhs, rhs, new_id, code), usage
 
     async def prove_edge(
@@ -606,8 +686,10 @@ class _AGYCLISession:
         *,
         feedback: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
-        operand_names = [p.name for p in task.protocol.operand_ports]
+        operand_ports = task.protocol.operand_ports
+        operand_names = [p.name for p in operand_ports]
         prompt = build_prove_edge_prompt(
             lhs,
             rhs,
@@ -618,15 +700,32 @@ class _AGYCLISession:
             structured_json=True,
             forbid_canonical_writes=True,
         )
-        raw, conv_id, usage = await self._invoke(
+        action = f"prove({edge.edge_key})"
+        model_slug = normalize_cli_model(self._config.prover_model, effort=self._config.effort)
+        raw, conv_id, usage, elapsed_s = await self._invoke(
             model=self._config.prover_model,
             prompt=prompt,
             is_planner=False,
-            action=f"prove({edge.edge_key})",
+            action=action,
             conversation_id_override=conversation_id,
-            json_schema=build_prover_json_schema(operand_names),
+            json_schema=build_prover_json_schema(operand_ports),
+            attempt=attempt,
         )
-        return parse_prover_response(raw, operand_names, conversation_id=conv_id), usage
+        resp = parse_prover_response(raw, operand_ports, conversation_id=conv_id)
+        self._record_trace(
+            role="prover",
+            action=action,
+            model=model_slug,
+            conversation_id=conv_id,
+            attempt=attempt,
+            elapsed_s=elapsed_s,
+            status="error" if resp.status == "error" else "ok",
+            usage=usage,
+            raw_response=raw,
+            extracted_code=resp.lean_code,
+            error=resp.summary if resp.status == "error" else None,
+        )
+        return resp, usage
 
     async def diagnose_and_patch(
         self,
@@ -634,19 +733,33 @@ class _AGYCLISession:
         bug: BugConfirmationResult,
         rtl_source: str,
     ) -> Tuple[Optional[Tuple[Path, str, str]], TokenUsage]:
-        prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source)
-        raw, _, usage = await self._invoke(
+        prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source, structured_json=True)
+        action = f"diagnose_and_patch({task.top})"
+        model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
+        raw, conv_id, usage, elapsed_s = await self._invoke(
             model=self._config.planner_model,
             prompt=prompt,
             is_planner=True,
-            action=f"diagnose_and_patch({task.top})",
+            action=action,
             allow_empty=True,
             json_schema=RTL_PATCH_JSON_SCHEMA,
         )
         patched = parse_rtl_patch_response(raw)
+        self._record_trace(
+            role="planner",
+            action=action,
+            model=model_slug,
+            conversation_id=conv_id,
+            attempt=1,
+            elapsed_s=elapsed_s,
+            status="ok" if patched.strip() else "error",
+            usage=usage,
+            raw_response=raw,
+            extracted_code=patched,
+            error=None if patched.strip() else "Antigravity CLI planner returned no valid RTL patch.",
+        )
         if not patched.strip():
             return None, usage
-        model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
         return (task.rtl_files[0], patched, f"AGY CLI ({model_slug}) repair for {bug.trigger_inputs}"), usage
 
 

@@ -11,6 +11,7 @@ Single owner of:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import subprocess
@@ -96,6 +97,21 @@ def _coerce_prover_response(raw: object) -> ProverResponse:
     return ProverResponse(status="proof", lean_code=str(raw))
 
 
+def _prove_edge_supported_kwargs(session: AgentSession) -> Tuple[bool, bool, bool]:
+    """Inspect `session.prove_edge` once to check support for `(feedback, conversation_id, attempt)`."""
+    try:
+        sig = inspect.signature(session.prove_edge)
+    except (TypeError, ValueError):
+        return False, False, False
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return (
+        has_var_kw or "feedback" in params,
+        has_var_kw or "conversation_id" in params,
+        has_var_kw or "attempt" in params,
+    )
+
+
 async def _invoke_prove_edge(
     session: AgentSession,
     task: VerificationTask,
@@ -105,18 +121,22 @@ async def _invoke_prove_edge(
     *,
     feedback: Optional[str],
     conversation_id: Optional[str],
+    attempt: int,
     timeout_s: float,
+    supported_kwargs: Tuple[bool, bool, bool],
 ) -> Tuple[ProverResponse, TokenUsage]:
-    if feedback is None and conversation_id is None:
-        raw, usage = await asyncio.wait_for(
-            session.prove_edge(task, lhs, rhs, edge),
-            timeout=timeout_s,
-        )
-    else:
-        raw, usage = await asyncio.wait_for(
-            session.prove_edge(task, lhs, rhs, edge, feedback=feedback, conversation_id=conversation_id),
-            timeout=timeout_s,
-        )
+    supports_feedback, supports_conv, supports_attempt = supported_kwargs
+    kwargs: Dict[str, object] = {}
+    if supports_feedback and feedback is not None:
+        kwargs["feedback"] = feedback
+    if supports_conv and conversation_id is not None:
+        kwargs["conversation_id"] = conversation_id
+    if supports_attempt:
+        kwargs["attempt"] = attempt
+    raw, usage = await asyncio.wait_for(
+        session.prove_edge(task, lhs, rhs, edge, **kwargs),
+        timeout=timeout_s,
+    )
     return _coerce_prover_response(raw), usage
 
 
@@ -172,339 +192,340 @@ async def _prove_single_edge(
         prover_conv_id: Optional[str] = None
         max_attempts = max(1, 1 + max_edge_retries)
         proof_path = module_to_lean_path(lean_dir, edge.lean_module)
+        supported_kwargs = _prove_edge_supported_kwargs(session)
+        proved = False
 
-        for attempt in range(1, max_attempts + 1):
-            logger.info(
-                "[edge %s] dispatching prover (%s ≡ %s, attempt %d/%d)",
-                edge.edge_key,
-                lhs.lean_module,
-                rhs.lean_module,
-                attempt,
-                max_attempts,
-            )
-            try:
-                resp, usage = await _invoke_prove_edge(
-                    session,
-                    task,
-                    lhs,
-                    rhs,
-                    edge,
-                    feedback=last_err,
-                    conversation_id=prover_conv_id,
-                    timeout_s=timeout_s,
-                )
-            except TypeError:
-                # Minimal test stub that does not accept retry kwargs
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="error",
-                        proof_code=last_code,
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=last_err or "Prover retry unsupported by backend",
-                        attempts=attempt - 1,
-                    ),
-                    total_usage,
-                )
-            except (TimeoutError, asyncio.TimeoutError) as exc:
-                logger.warning("[edge %s] prover timed out after %.1fs", edge.edge_key, time.perf_counter() - t0)
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="timeout",
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=str(exc) or f"Prover timed out after {timeout_s}s",
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
-            except Exception as exc:  # noqa: BLE001
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="error",
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=f"{type(exc).__name__}: {exc}",
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
+        try:
+            for attempt in range(1, max_attempts + 1):
+                if attempt > 1 and not supported_kwargs[0]:
+                    # Minimal test stub that does not accept retry feedback kwargs
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="error",
+                            proof_code=last_code,
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=last_err or "Prover retry unsupported by backend",
+                            attempts=attempt - 1,
+                        ),
+                        total_usage,
+                    )
 
-            total_usage = total_usage + usage
-            if resp.conversation_id:
-                prover_conv_id = resp.conversation_id
-
-            # Structured counterexample reported directly by the prover -> triage via Lean + cocotb
-            if resp.status == "counterexample" and resp.counterexample:
                 logger.info(
-                    "[edge %s] prover reported counterexample %s on attempt %d",
+                    "[edge %s] dispatching prover (%s ≡ %s, attempt %d/%d)",
                     edge.edge_key,
-                    resp.counterexample,
-                    attempt,
-                )
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="counterexample",
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        counterexample=resp.counterexample,
-                        error_message=resp.summary or f"Prover reported counterexample {resp.counterexample}",
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
-
-            if resp.status != "proof" or not resp.lean_code.strip():
-                last_err = resp.summary or "Prover returned empty Lean proof."
-                logger.warning(
-                    "[edge %s] attempt %d/%d returned non-proof (%s)",
-                    edge.edge_key,
+                    lhs.lean_module,
+                    rhs.lean_module,
                     attempt,
                     max_attempts,
-                    last_err[:200],
                 )
-                if attempt < max_attempts:
-                    continue
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="error",
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=last_err,
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
+                try:
+                    resp, usage = await _invoke_prove_edge(
+                        session,
+                        task,
+                        lhs,
+                        rhs,
+                        edge,
+                        feedback=last_err,
+                        conversation_id=prover_conv_id,
+                        attempt=attempt,
+                        timeout_s=timeout_s,
+                        supported_kwargs=supported_kwargs,
+                    )
+                except (TimeoutError, asyncio.TimeoutError) as exc:
+                    logger.warning("[edge %s] prover timed out after %.1fs", edge.edge_key, time.perf_counter() - t0)
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="timeout",
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=str(exc) or f"Prover timed out after {timeout_s}s",
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="error",
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=f"{type(exc).__name__}: {exc}",
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
 
-            proof_code = resp.lean_code
-            last_code = proof_code
+                total_usage = total_usage + usage
+                if resp.conversation_id:
+                    prover_conv_id = resp.conversation_id
 
-            # Static forbidden-token check before invoking Lean
-            proof_path.parent.mkdir(parents=True, exist_ok=True)
-            proof_path.write_text(proof_code, encoding="utf-8")
-
-            repo_root = lean_dir.parent
-            proof_rel = proof_path.relative_to(repo_root) if proof_path.is_relative_to(repo_root) else proof_path
-            forbidden = scan_forbidden_tokens(proof_path.parent, repo_root=repo_root)
-            file_forbidden = [h for h in forbidden if h.startswith(f"{proof_rel}:")]
-            if file_forbidden:
-                proof_path.unlink(missing_ok=True)
-                last_err = "Forbidden Lean token in subagent proof: " + "; ".join(file_forbidden)
-                if attempt < max_attempts:
-                    continue
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="error",
-                        proof_code=proof_code,
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=last_err,
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
-
-            # Kernel check via `lake build <module>` + `lake env lean <rel_path>` for `#print axioms`
-            rel_path = str(proof_path.relative_to(lean_dir))
-            t_build = time.perf_counter()
-            try:
-                build_res = await asyncio.to_thread(
-                    _run_subprocess, ["lake", "build", edge.lean_module], lean_dir, timeout_s
-                )
-            except subprocess.TimeoutExpired:
-                total_build_s += time.perf_counter() - t_build
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="timeout",
-                        proof_code=proof_code,
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=f"Lean kernel check timed out after {timeout_s}s",
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
-            total_build_s += time.perf_counter() - t_build
-
-            if build_res.returncode != 0:
-                combined = f"{build_res.stdout}\n{build_res.stderr}"
-                op_names = [p.name for p in task.protocol.operand_ports]
-                cex = extract_counterexample_from_lean_output(combined, op_names)
-                if cex is not None or "found a counterexample" in combined.lower():
-                    proof_path.unlink(missing_ok=True)
+                # Structured counterexample reported directly by the prover -> triage via Lean + cocotb
+                if resp.status == "counterexample" and resp.counterexample:
+                    logger.info(
+                        "[edge %s] prover reported counterexample %s on attempt %d",
+                        edge.edge_key,
+                        resp.counterexample,
+                        attempt,
+                    )
                     return (
                         EdgeProofResult(
                             edge_key=edge.edge_key,
                             status="counterexample",
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            counterexample=resp.counterexample,
+                            error_message=resp.summary or f"Prover reported counterexample {resp.counterexample}",
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+
+                if resp.status != "proof" or not resp.lean_code.strip():
+                    last_err = resp.summary or "Prover returned empty Lean proof."
+                    logger.warning(
+                        "[edge %s] attempt %d/%d returned non-proof (%s)",
+                        edge.edge_key,
+                        attempt,
+                        max_attempts,
+                        last_err[:200],
+                    )
+                    if attempt < max_attempts:
+                        continue
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="error",
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=last_err,
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+
+                proof_code = resp.lean_code
+                last_code = proof_code
+
+                # Static forbidden-token check before invoking Lean
+                proof_path.parent.mkdir(parents=True, exist_ok=True)
+                proof_path.write_text(proof_code, encoding="utf-8")
+
+                repo_root = lean_dir.parent
+                proof_rel = proof_path.relative_to(repo_root) if proof_path.is_relative_to(repo_root) else proof_path
+                forbidden = scan_forbidden_tokens(proof_path.parent, repo_root=repo_root)
+                file_forbidden = [h for h in forbidden if h.startswith(f"{proof_rel}:")]
+                if file_forbidden:
+                    proof_path.unlink(missing_ok=True)
+                    last_err = "Forbidden Lean token in subagent proof: " + "; ".join(file_forbidden)
+                    if attempt < max_attempts:
+                        continue
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="error",
                             proof_code=proof_code,
                             theorem_name=edge.theorem_name,
                             lean_module=edge.lean_module,
                             build_s=round(total_build_s, 3),
                             elapsed_s=round(time.perf_counter() - t0, 3),
                             tokens_used=total_usage.total,
-                            counterexample=cex,
-                            error_message=combined.strip(),
+                            error_message=last_err,
                             attempts=attempt,
                         ),
                         total_usage,
                     )
-                last_err = combined.strip()
-                logger.warning(
-                    "[edge %s] lake build failed on attempt %d/%d",
+
+                # Kernel check via `lake build <module>` + `lake env lean <rel_path>` for `#print axioms`
+                rel_path = str(proof_path.relative_to(lean_dir))
+                t_build = time.perf_counter()
+                try:
+                    build_res = await asyncio.to_thread(
+                        _run_subprocess, ["lake", "build", edge.lean_module], lean_dir, timeout_s
+                    )
+                except subprocess.TimeoutExpired:
+                    total_build_s += time.perf_counter() - t_build
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="timeout",
+                            proof_code=proof_code,
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=f"Lean kernel check timed out after {timeout_s}s",
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+                total_build_s += time.perf_counter() - t_build
+
+                if build_res.returncode != 0:
+                    proof_path.unlink(missing_ok=True)
+                    combined = f"{build_res.stdout}\n{build_res.stderr}"
+                    op_names = [p.name for p in task.protocol.operand_ports]
+                    cex = extract_counterexample_from_lean_output(combined, op_names)
+                    if cex is not None or "found a counterexample" in combined.lower():
+                        return (
+                            EdgeProofResult(
+                                edge_key=edge.edge_key,
+                                status="counterexample",
+                                proof_code=proof_code,
+                                theorem_name=edge.theorem_name,
+                                lean_module=edge.lean_module,
+                                build_s=round(total_build_s, 3),
+                                elapsed_s=round(time.perf_counter() - t0, 3),
+                                tokens_used=total_usage.total,
+                                counterexample=cex,
+                                error_message=combined.strip(),
+                                attempts=attempt,
+                            ),
+                            total_usage,
+                        )
+                    last_err = combined.strip()
+                    logger.warning(
+                        "[edge %s] lake build failed on attempt %d/%d",
+                        edge.edge_key,
+                        attempt,
+                        max_attempts,
+                    )
+                    if attempt < max_attempts:
+                        continue
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="error",
+                            proof_code=proof_code,
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=last_err,
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+
+                try:
+                    audit_res = await asyncio.to_thread(
+                        _run_subprocess, ["lake", "env", "lean", rel_path], lean_dir, timeout_s
+                    )
+                except subprocess.TimeoutExpired:
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="timeout",
+                            proof_code=proof_code,
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=f"Lean axiom audit timed out after {timeout_s}s",
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+                combined_audit = f"{audit_res.stdout}\n{audit_res.stderr}"
+                audited, disallowed = parse_axiom_audit(combined_audit)
+                full_thm = f"{edge.lean_module}.{edge.theorem_name}"
+                target_audited = full_thm in audited or edge.theorem_name in audited
+                if audit_res.returncode != 0 or disallowed or not target_audited:
+                    proof_path.unlink(missing_ok=True)
+                    last_err = (
+                        f"Axiom audit failed for {edge.lean_module}: "
+                        f"target={full_thm}, audited={sorted(audited.keys())}, disallowed={disallowed}"
+                    )
+                    logger.warning(
+                        "[edge %s] axiom audit failed on attempt %d/%d: %s",
+                        edge.edge_key,
+                        attempt,
+                        max_attempts,
+                        last_err,
+                    )
+                    if attempt < max_attempts:
+                        continue
+                    return (
+                        EdgeProofResult(
+                            edge_key=edge.edge_key,
+                            status="error",
+                            proof_code=proof_code,
+                            theorem_name=edge.theorem_name,
+                            lean_module=edge.lean_module,
+                            build_s=round(total_build_s, 3),
+                            elapsed_s=round(time.perf_counter() - t0, 3),
+                            tokens_used=total_usage.total,
+                            error_message=last_err,
+                            attempts=attempt,
+                        ),
+                        total_usage,
+                    )
+
+                elapsed_s = round(time.perf_counter() - t0, 3)
+                logger.info(
+                    "[edge %s] PROVED in %.1fs (attempts=%d, lake_build=%.1fs, tokens=%d)",
                     edge.edge_key,
+                    elapsed_s,
                     attempt,
-                    max_attempts,
+                    total_build_s,
+                    total_usage.total,
                 )
-                if attempt < max_attempts:
-                    continue
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="error",
-                        proof_code=proof_code,
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=last_err,
-                        attempts=attempt,
-                    ),
-                    total_usage,
+                result = EdgeProofResult(
+                    edge_key=edge.edge_key,
+                    status="proved",
+                    proof_code=proof_code,
+                    theorem_name=edge.theorem_name,
+                    lean_module=edge.lean_module,
+                    build_s=round(total_build_s, 3),
+                    elapsed_s=elapsed_s,
+                    tokens_used=total_usage.total,
+                    reused=False,
+                    attempts=attempt,
                 )
+                proved = True
+                if edge.fingerprint:
+                    proof_cache[edge.fingerprint] = result
+                return result, total_usage
 
-            try:
-                audit_res = await asyncio.to_thread(
-                    _run_subprocess, ["lake", "env", "lean", rel_path], lean_dir, timeout_s
-                )
-            except subprocess.TimeoutExpired:
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="timeout",
-                        proof_code=proof_code,
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=f"Lean axiom audit timed out after {timeout_s}s",
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
-            combined_audit = f"{audit_res.stdout}\n{audit_res.stderr}"
-            audited, disallowed = parse_axiom_audit(combined_audit)
-            full_thm = f"{edge.lean_module}.{edge.theorem_name}"
-            target_audited = full_thm in audited or edge.theorem_name in audited
-            if audit_res.returncode != 0 or disallowed or not target_audited:
-                last_err = (
-                    f"Axiom audit failed for {edge.lean_module}: "
-                    f"target={full_thm}, audited={sorted(audited.keys())}, disallowed={disallowed}"
-                )
-                logger.warning(
-                    "[edge %s] axiom audit failed on attempt %d/%d: %s",
-                    edge.edge_key,
-                    attempt,
-                    max_attempts,
-                    last_err,
-                )
-                if attempt < max_attempts:
-                    continue
-                proof_path.unlink(missing_ok=True)
-                return (
-                    EdgeProofResult(
-                        edge_key=edge.edge_key,
-                        status="error",
-                        proof_code=proof_code,
-                        theorem_name=edge.theorem_name,
-                        lean_module=edge.lean_module,
-                        build_s=round(total_build_s, 3),
-                        elapsed_s=round(time.perf_counter() - t0, 3),
-                        tokens_used=total_usage.total,
-                        error_message=last_err,
-                        attempts=attempt,
-                    ),
-                    total_usage,
-                )
-
-            elapsed_s = round(time.perf_counter() - t0, 3)
-            logger.info(
-                "[edge %s] PROVED in %.1fs (attempts=%d, lake_build=%.1fs, tokens=%d)",
-                edge.edge_key,
-                elapsed_s,
-                attempt,
-                total_build_s,
-                total_usage.total,
+            return (
+                EdgeProofResult(
+                    edge_key=edge.edge_key,
+                    status="error",
+                    proof_code=last_code,
+                    theorem_name=edge.theorem_name,
+                    lean_module=edge.lean_module,
+                    build_s=round(total_build_s, 3),
+                    elapsed_s=round(time.perf_counter() - t0, 3),
+                    tokens_used=total_usage.total,
+                    error_message=last_err or "Exhausted prover attempts",
+                    attempts=max_attempts,
+                ),
+                total_usage,
             )
-            result = EdgeProofResult(
-                edge_key=edge.edge_key,
-                status="proved",
-                proof_code=proof_code,
-                theorem_name=edge.theorem_name,
-                lean_module=edge.lean_module,
-                build_s=round(total_build_s, 3),
-                elapsed_s=elapsed_s,
-                tokens_used=total_usage.total,
-                reused=False,
-                attempts=attempt,
-            )
-            if edge.fingerprint:
-                proof_cache[edge.fingerprint] = result
-            return result, total_usage
-
-        proof_path.unlink(missing_ok=True)
-        return (
-            EdgeProofResult(
-                edge_key=edge.edge_key,
-                status="error",
-                proof_code=last_code,
-                theorem_name=edge.theorem_name,
-                lean_module=edge.lean_module,
-                build_s=round(total_build_s, 3),
-                elapsed_s=round(time.perf_counter() - t0, 3),
-                tokens_used=total_usage.total,
-                error_message=last_err or "Exhausted prover attempts",
-                attempts=max_attempts,
-            ),
-            total_usage,
-        )
+        finally:
+            if not proved:
+                proof_path.unlink(missing_ok=True)
 
 
 async def prove_edges_parallel(

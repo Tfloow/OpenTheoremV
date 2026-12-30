@@ -54,14 +54,31 @@ class RunArtifactStore:
         *,
         repo_root: Optional[Path] = None,
         run_id: Optional[str] = None,
+        log_path: Optional[Path] = None,
     ) -> None:
         now = datetime.now(timezone.utc)
         self.started_at: str = now.isoformat()
         self.git_sha, self.git_dirty = get_git_metadata(repo_root or runs_root)
-        self.run_id: str = run_id or f"{now.strftime('%Y%m%d_%H%M%S')}_{self.git_sha}"
-        self.run_dir: Path = runs_root / self.run_id
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.log_path: Path = self.run_dir / "run.log"
+        runs_root.mkdir(parents=True, exist_ok=True)
+        if run_id is not None:
+            self.run_id: str = run_id
+            self.run_dir: Path = runs_root / self.run_id
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            base_id = f"{now.strftime('%Y%m%d_%H%M%S_%f')}_{self.git_sha}"
+            candidate = base_id
+            suffix = 1
+            while True:
+                candidate_dir = runs_root / candidate
+                try:
+                    candidate_dir.mkdir(parents=False, exist_ok=False)
+                    self.run_id = candidate
+                    self.run_dir = candidate_dir
+                    break
+                except FileExistsError:
+                    candidate = f"{base_id}_{suffix}"
+                    suffix += 1
+        self.log_path: Path = log_path if log_path is not None else (self.run_dir / "run.log")
         self.traces_path: Path = self.run_dir / "traces.jsonl"
         self._lock = threading.Lock()
 
