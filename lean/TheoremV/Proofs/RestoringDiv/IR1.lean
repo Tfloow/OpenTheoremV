@@ -1,32 +1,28 @@
 import TheoremV.Ref.RestoringDiv
 
 /-!
-# Speculated IR1 (Algorithmic Recurrence): Restoring Unsigned Divider
+# Speculated IR1 for `restoring_div`
 
-Abstracts away FSM control states (`busy`, `done`, `cnt`) into a pure 8-step
-restoring-division recurrence over `(rem, q, d)`.
+Word-level 8-bit `BitVec` unsigned division/remainder IR bridging the 8-cycle
+restoring-division RTL FSM (`TheoremV.Proofs.RestoringDiv.DuvWrapper.eval`)
+and the `Nat`-level golden reference (`TheoremV.Ref.RestoringDiv.eval`).
+
+- **DUV -> IR1**: Pure `BitVec` equivalence between the unrolled 8-cycle
+  restoring-division FSM datapath and word-level `BitVec` unsigned division
+  (`/` and `%`) with divide-by-zero returning `quotient = 255#8` and
+  `remainder = inp.dividend`, amenable to `bv_decide` (or step-by-step
+  subdivision if needed).
+- **IR1 -> REF**: Direct `BitVec 8` to `Nat` correspondence via
+  `BitVec.eq_of_toNat_eq`, `BitVec.toNat_udiv`, and `BitVec.toNat_umod`.
 -/
 
 namespace TheoremV.Proofs.RestoringDiv.IR1
 
 @[inline, simp]
-def stepRec (rem : BitVec 9) (q d : BitVec 8) : BitVec 9 × BitVec 8 :=
-  let nextRem : BitVec 9 := (rem.extractLsb' 0 8) ++ (BitVec.ofBool (q.getLsbD 7))
-  let dExt : BitVec 9 := d.zeroExtend 9
-  let qShift : BitVec 7 := q.extractLsb' 0 7
-  let ge := dExt ≤ nextRem
-  (if ge then nextRem - dExt else nextRem, if ge then qShift ++ 1#1 else qShift ++ 0#1)
-
-@[inline, simp]
-def loopRec (n : Nat) (rem : BitVec 9) (q d : BitVec 8) : BitVec 9 × BitVec 8 :=
-  match n with
-  | 0 => (rem, q)
-  | k + 1 =>
-    let (rem', q') := stepRec rem q d
-    loopRec k rem' q' d
-
 def eval (inp : TheoremV.Ref.RestoringDiv.Input) : TheoremV.Ref.RestoringDiv.Output :=
-  let (rem, q) := loopRec 8 0#9 inp.dividend inp.divisor
-  { quotient := q, remainder := rem.extractLsb' 0 8 }
+  if inp.divisor == 0#8 then
+    { quotient := 255#8, remainder := inp.dividend }
+  else
+    { quotient := inp.dividend / inp.divisor, remainder := inp.dividend % inp.divisor }
 
 end TheoremV.Proofs.RestoringDiv.IR1

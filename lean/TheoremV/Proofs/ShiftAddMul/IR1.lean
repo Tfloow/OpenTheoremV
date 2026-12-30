@@ -1,29 +1,24 @@
 import TheoremV.Ref.ShiftAddMul
 
 /-!
-# Speculated IR1 (Algorithmic Recurrence): Shift-and-Add Multiplier
+# Speculated IR1 for `shift_add_mul`
 
-Abstracts away FSM control states (`busy`, `done`, `cnt`) into a pure 8-step
-bitvector recurrence over `(acc, mcand, mplier)`.
+Word-level 16-bit `BitVec` multiplication IR bridging the 8-cycle shift-and-add
+RTL FSM (`TheoremV.Proofs.ShiftAddMul.DuvWrapper.eval`) and the `Nat`-level
+golden reference (`TheoremV.Ref.ShiftAddMul.eval`).
+
+- **DUV -> IR1**: Pure `BitVec` equivalence between the unrolled 8-cycle
+  shift-and-add FSM datapath and `(inp.a.zeroExtend 16) * (inp.b.zeroExtend 16)`,
+  decidable directly by `bv_decide` after unfolding the RTL step definitions.
+- **IR1 -> REF**: Direct `BitVec 16` multiplication to `Nat` multiplication
+  correspondence (`BitVec.ofNat 16 (inp.a.toNat * inp.b.toNat)`), provable via
+  `BitVec.eq_of_toNat_eq`, `BitVec.toNat_mul`, and `BitVec.toNat_zeroExtend`.
 -/
 
 namespace TheoremV.Proofs.ShiftAddMul.IR1
 
 @[inline, simp]
-def stepRec (acc mcand : BitVec 16) (mplier : BitVec 8) : BitVec 16 × BitVec 16 × BitVec 8 :=
-  let acc' := if mplier.getLsbD 0 then acc + mcand else acc
-  (acc', mcand <<< 1, mplier >>> 1)
-
-@[inline, simp]
-def loopRec (n : Nat) (acc mcand : BitVec 16) (mplier : BitVec 8) : BitVec 16 :=
-  match n with
-  | 0 => acc
-  | k + 1 =>
-    let (acc', mcand', mplier') := stepRec acc mcand mplier
-    loopRec k acc' mcand' mplier'
-
 def eval (inp : TheoremV.Ref.ShiftAddMul.Input) : TheoremV.Ref.ShiftAddMul.Output :=
-  let acc := loopRec 8 0#16 (inp.a.zeroExtend 16) inp.b
-  { product := acc }
+  { product := (inp.a.zeroExtend 16) * (inp.b.zeroExtend 16) }
 
 end TheoremV.Proofs.ShiftAddMul.IR1

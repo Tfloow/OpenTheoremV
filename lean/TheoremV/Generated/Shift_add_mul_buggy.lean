@@ -15,12 +15,12 @@ structure Input where
   deriving Repr, DecidableEq, Inhabited
 
 structure State where
-  procdff_89 : BitVec 1 := 0#1
-  procdff_90 : BitVec 1 := 0#1
-  procdff_91 : BitVec 4 := 0#4
-  procdff_92 : BitVec 16 := 0#16
-  procdff_93 : BitVec 16 := 0#16
-  procdff_94 : BitVec 8 := 0#8
+  procdff_71 : BitVec 1 := 0#1
+  procdff_72 : BitVec 1 := 0#1
+  procdff_73 : BitVec 4 := 0#4
+  procdff_74 : BitVec 16 := 0#16
+  procdff_75 : BitVec 16 := 0#16
+  procdff_76 : BitVec 8 := 0#8
   deriving Repr, DecidableEq, Inhabited
 
 structure Output where
@@ -31,73 +31,73 @@ structure Output where
 def init : State := {}
 
 def out_done (st : State) (inp : Input) : BitVec 1 :=
-  st.procdff_89
+  st.procdff_71
 
 def out_product (st : State) (inp : Input) : BitVec 16 :=
-  st.procdff_92
+  st.procdff_74
 
 def outputs (st : State) (inp : Input) : Output :=
-  let add_L36_2 := yosysAdd false false 16 (st.procdff_92) (st.procdff_93)
-  let eq_L40_5 := yosysEq false false 1 (st.procdff_91) (BitVec.ofNat 4 1)
-  let procmux_26 := yosysMux (st.procdff_94) (inp.b) (inp.start)
-  let procmux_29 := yosysMux (procmux_26) ((BitVec.ofNat 1 0 ++ (slice st.procdff_94 1 7))) (st.procdff_90)
-  let procmux_32 := yosysMux (procmux_29) (BitVec.ofNat 8 0) (inp.rst)
-  let procmux_35 := yosysMux (st.procdff_93) ((BitVec.ofNat 8 0 ++ inp.a)) (inp.start)
-  let procmux_38 := yosysMux (procmux_35) (((slice st.procdff_93 0 15) ++ BitVec.ofNat 1 0)) (st.procdff_90)
-  let procmux_41 := yosysMux (procmux_38) (BitVec.ofNat 16 0) (inp.rst)
-  let procmux_44 := yosysMux (st.procdff_92) (BitVec.ofNat 16 0) (inp.start)
-  let procmux_47 := yosysMux (st.procdff_92) (add_L36_2) ((slice st.procdff_94 0 1))
-  let procmux_49 := yosysMux (procmux_44) (procmux_47) (st.procdff_90)
-  let procmux_52 := yosysMux (procmux_49) (BitVec.ofNat 16 0) (inp.rst)
-  let procmux_55 := yosysMux (st.procdff_91) (BitVec.ofNat 4 8) (inp.start)
-  let sub_L45_6 := yosysSub false false 4 (st.procdff_91) (BitVec.ofNat 4 1)
-  let procmux_59 := yosysMux (sub_L45_6) (BitVec.ofNat 4 0) (eq_L40_5)
-  let procmux_61 := yosysMux (procmux_55) (procmux_59) (st.procdff_90)
-  let procmux_64 := yosysMux (procmux_61) (BitVec.ofNat 4 0) (inp.rst)
-  let procmux_67 := yosysMux (st.procdff_90) (BitVec.ofNat 1 1) (inp.start)
-  let procmux_71 := yosysMux (st.procdff_90) (BitVec.ofNat 1 0) (eq_L40_5)
-  let procmux_73 := yosysMux (procmux_67) (procmux_71) (st.procdff_90)
-  let procmux_76 := yosysMux (procmux_73) (BitVec.ofNat 1 0) (inp.rst)
-  let procmux_82 := yosysMux (st.procdff_89) (BitVec.ofNat 1 1) (eq_L40_5)
-  let procmux_84 := yosysMux (BitVec.ofNat 1 0) (procmux_82) (st.procdff_90)
-  let procmux_87 := yosysMux (procmux_84) (BitVec.ofNat 1 0) (inp.rst)
+  let add_L30_2 := yosysAdd false false 16 (st.procdff_74) (st.procdff_75)
+  let eq_L34_5 := yosysEq false false 1 (st.procdff_73) (BitVec.ofNat 4 1)
+  let procmux_8 := yosysMux (st.procdff_76) (inp.b) (inp.start)
+  let procmux_11 := yosysMux (procmux_8) ((BitVec.ofNat 1 0 ++ (slice st.procdff_76 1 7))) (st.procdff_72)
+  let procmux_14 := yosysMux (procmux_11) (BitVec.ofNat 8 0) (inp.rst)
+  let procmux_17 := yosysMux (st.procdff_75) ((BitVec.ofNat 8 0 ++ inp.a)) (inp.start)
+  let procmux_20 := yosysMux (procmux_17) (((slice st.procdff_75 0 15) ++ BitVec.ofNat 1 0)) (st.procdff_72)
+  let procmux_23 := yosysMux (procmux_20) (BitVec.ofNat 16 0) (inp.rst)
+  let procmux_26 := yosysMux (st.procdff_74) (BitVec.ofNat 16 0) (inp.start)
+  let procmux_29 := yosysMux (st.procdff_74) (add_L30_2) ((slice st.procdff_76 0 1))
+  let procmux_31 := yosysMux (procmux_26) (procmux_29) (st.procdff_72)
+  let procmux_34 := yosysMux (procmux_31) (BitVec.ofNat 16 0) (inp.rst)
+  let procmux_37 := yosysMux (st.procdff_73) (BitVec.ofNat 4 8) (inp.start)
+  let sub_L39_6 := yosysSub false false 4 (st.procdff_73) (BitVec.ofNat 4 1)
+  let procmux_41 := yosysMux (sub_L39_6) (BitVec.ofNat 4 0) (eq_L34_5)
+  let procmux_43 := yosysMux (procmux_37) (procmux_41) (st.procdff_72)
+  let procmux_46 := yosysMux (procmux_43) (BitVec.ofNat 4 0) (inp.rst)
+  let procmux_49 := yosysMux (st.procdff_72) (BitVec.ofNat 1 1) (inp.start)
+  let procmux_53 := yosysMux (st.procdff_72) (BitVec.ofNat 1 0) (eq_L34_5)
+  let procmux_55 := yosysMux (procmux_49) (procmux_53) (st.procdff_72)
+  let procmux_58 := yosysMux (procmux_55) (BitVec.ofNat 1 0) (inp.rst)
+  let procmux_64 := yosysMux (st.procdff_71) (BitVec.ofNat 1 1) (eq_L34_5)
+  let procmux_66 := yosysMux (BitVec.ofNat 1 0) (procmux_64) (st.procdff_72)
+  let procmux_69 := yosysMux (procmux_66) (BitVec.ofNat 1 0) (inp.rst)
   {
-    done := st.procdff_89,
-    product := st.procdff_92,
+    done := st.procdff_71,
+    product := st.procdff_74,
   }
 
 def step (st : State) (inp : Input) : State :=
-  let add_L36_2 := yosysAdd false false 16 (st.procdff_92) (st.procdff_93)
-  let eq_L40_5 := yosysEq false false 1 (st.procdff_91) (BitVec.ofNat 4 1)
-  let procmux_26 := yosysMux (st.procdff_94) (inp.b) (inp.start)
-  let procmux_29 := yosysMux (procmux_26) ((BitVec.ofNat 1 0 ++ (slice st.procdff_94 1 7))) (st.procdff_90)
-  let procmux_32 := yosysMux (procmux_29) (BitVec.ofNat 8 0) (inp.rst)
-  let procmux_35 := yosysMux (st.procdff_93) ((BitVec.ofNat 8 0 ++ inp.a)) (inp.start)
-  let procmux_38 := yosysMux (procmux_35) (((slice st.procdff_93 0 15) ++ BitVec.ofNat 1 0)) (st.procdff_90)
-  let procmux_41 := yosysMux (procmux_38) (BitVec.ofNat 16 0) (inp.rst)
-  let procmux_44 := yosysMux (st.procdff_92) (BitVec.ofNat 16 0) (inp.start)
-  let procmux_47 := yosysMux (st.procdff_92) (add_L36_2) ((slice st.procdff_94 0 1))
-  let procmux_49 := yosysMux (procmux_44) (procmux_47) (st.procdff_90)
-  let procmux_52 := yosysMux (procmux_49) (BitVec.ofNat 16 0) (inp.rst)
-  let procmux_55 := yosysMux (st.procdff_91) (BitVec.ofNat 4 8) (inp.start)
-  let sub_L45_6 := yosysSub false false 4 (st.procdff_91) (BitVec.ofNat 4 1)
-  let procmux_59 := yosysMux (sub_L45_6) (BitVec.ofNat 4 0) (eq_L40_5)
-  let procmux_61 := yosysMux (procmux_55) (procmux_59) (st.procdff_90)
-  let procmux_64 := yosysMux (procmux_61) (BitVec.ofNat 4 0) (inp.rst)
-  let procmux_67 := yosysMux (st.procdff_90) (BitVec.ofNat 1 1) (inp.start)
-  let procmux_71 := yosysMux (st.procdff_90) (BitVec.ofNat 1 0) (eq_L40_5)
-  let procmux_73 := yosysMux (procmux_67) (procmux_71) (st.procdff_90)
-  let procmux_76 := yosysMux (procmux_73) (BitVec.ofNat 1 0) (inp.rst)
-  let procmux_82 := yosysMux (st.procdff_89) (BitVec.ofNat 1 1) (eq_L40_5)
-  let procmux_84 := yosysMux (BitVec.ofNat 1 0) (procmux_82) (st.procdff_90)
-  let procmux_87 := yosysMux (procmux_84) (BitVec.ofNat 1 0) (inp.rst)
+  let add_L30_2 := yosysAdd false false 16 (st.procdff_74) (st.procdff_75)
+  let eq_L34_5 := yosysEq false false 1 (st.procdff_73) (BitVec.ofNat 4 1)
+  let procmux_8 := yosysMux (st.procdff_76) (inp.b) (inp.start)
+  let procmux_11 := yosysMux (procmux_8) ((BitVec.ofNat 1 0 ++ (slice st.procdff_76 1 7))) (st.procdff_72)
+  let procmux_14 := yosysMux (procmux_11) (BitVec.ofNat 8 0) (inp.rst)
+  let procmux_17 := yosysMux (st.procdff_75) ((BitVec.ofNat 8 0 ++ inp.a)) (inp.start)
+  let procmux_20 := yosysMux (procmux_17) (((slice st.procdff_75 0 15) ++ BitVec.ofNat 1 0)) (st.procdff_72)
+  let procmux_23 := yosysMux (procmux_20) (BitVec.ofNat 16 0) (inp.rst)
+  let procmux_26 := yosysMux (st.procdff_74) (BitVec.ofNat 16 0) (inp.start)
+  let procmux_29 := yosysMux (st.procdff_74) (add_L30_2) ((slice st.procdff_76 0 1))
+  let procmux_31 := yosysMux (procmux_26) (procmux_29) (st.procdff_72)
+  let procmux_34 := yosysMux (procmux_31) (BitVec.ofNat 16 0) (inp.rst)
+  let procmux_37 := yosysMux (st.procdff_73) (BitVec.ofNat 4 8) (inp.start)
+  let sub_L39_6 := yosysSub false false 4 (st.procdff_73) (BitVec.ofNat 4 1)
+  let procmux_41 := yosysMux (sub_L39_6) (BitVec.ofNat 4 0) (eq_L34_5)
+  let procmux_43 := yosysMux (procmux_37) (procmux_41) (st.procdff_72)
+  let procmux_46 := yosysMux (procmux_43) (BitVec.ofNat 4 0) (inp.rst)
+  let procmux_49 := yosysMux (st.procdff_72) (BitVec.ofNat 1 1) (inp.start)
+  let procmux_53 := yosysMux (st.procdff_72) (BitVec.ofNat 1 0) (eq_L34_5)
+  let procmux_55 := yosysMux (procmux_49) (procmux_53) (st.procdff_72)
+  let procmux_58 := yosysMux (procmux_55) (BitVec.ofNat 1 0) (inp.rst)
+  let procmux_64 := yosysMux (st.procdff_71) (BitVec.ofNat 1 1) (eq_L34_5)
+  let procmux_66 := yosysMux (BitVec.ofNat 1 0) (procmux_64) (st.procdff_72)
+  let procmux_69 := yosysMux (procmux_66) (BitVec.ofNat 1 0) (inp.rst)
   {
-    procdff_89 := procmux_87,
-    procdff_90 := procmux_76,
-    procdff_91 := procmux_64,
-    procdff_92 := procmux_52,
-    procdff_93 := procmux_41,
-    procdff_94 := procmux_32,
+    procdff_71 := procmux_69,
+    procdff_72 := procmux_58,
+    procdff_73 := procmux_46,
+    procdff_74 := procmux_34,
+    procdff_75 := procmux_23,
+    procdff_76 := procmux_14,
   }
 
 end Shift_add_mul_buggy
