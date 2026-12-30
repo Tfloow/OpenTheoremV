@@ -53,6 +53,7 @@ from agent.models import (  # noqa: E402
     VerificationTask,
 )
 from agent.orchestrator import TheoremVOrchestrator  # noqa: E402
+from agent.run_artifacts import RunArtifactStore, get_git_metadata  # noqa: E402
 from benchmarks.phase2.refs import RESTORING_DIV_REF_SPEC, SHIFT_ADD_MUL_REF_SPEC  # noqa: E402
 from verification.diff_validator import MIN_SOUNDNESS_CYCLES  # noqa: E402
 from verification.proof_audit import audit_all_proofs, lean_env  # noqa: E402
@@ -675,7 +676,35 @@ def main() -> int:
 
     is_live = args.backend in ("agy", "agy-sdk", "agy-cli")
     timeout_s = args.timeout if args.timeout is not None else (300.0 if is_live else 120.0)
-    log_file_path = Path(args.log_file) if args.log_file else (BENCH_DIR / "run.log" if is_live else None)
+
+    # Validate SDK auth BEFORE opening any log file or creating run directories
+    # so invalid invocations / unit tests never clobber existing run artifacts.
+    if args.backend == "agy-sdk":
+        use_vertex = bool(
+            args.vertex or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
+        )
+        use_enterprise = os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
+        has_api_key = bool(os.environ.get("GEMINI_API_KEY"))
+        has_vertex_coords = bool(
+            (args.project or os.environ.get("GOOGLE_CLOUD_PROJECT"))
+            and (args.location or os.environ.get("GOOGLE_CLOUD_LOCATION"))
+        )
+        has_sdk_auth = (
+            (use_vertex and (has_vertex_coords or has_api_key))
+            or use_enterprise
+            or (not use_vertex and has_api_key)
+        )
+        if not has_sdk_auth:
+            parser.error(
+                "--backend agy-sdk requires GEMINI_API_KEY or --vertex with --project/--location "
+                "(or use --backend agy / --backend agy-cli with `agy login`)."
+            )
+
+    custom_log_path = Path(args.log_file) if args.log_file else None
+    artifact_store: Optional[RunArtifactStore] = (
+        RunArtifactStore(BENCH_DIR / "runs", repo_root=REPO_ROOT, log_path=custom_log_path) if is_live else None
+    )
+    log_file_path = artifact_store.log_path if artifact_store is not None else custom_log_path
 
     handlers: List[logging.Handler] = []
     fmt = logging.Formatter("[%(asctime)s] [%(name)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")
@@ -710,32 +739,13 @@ def main() -> int:
             edge_timeout_s=timeout_s,
         )
         if args.backend == "agy-sdk":
-            use_vertex = bool(
-                args.vertex or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
-            )
-            use_enterprise = os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").lower() in ("true", "1")
-            has_api_key = bool(os.environ.get("GEMINI_API_KEY"))
-            has_vertex_coords = bool(
-                (args.project or os.environ.get("GOOGLE_CLOUD_PROJECT"))
-                and (args.location or os.environ.get("GOOGLE_CLOUD_LOCATION"))
-            )
-            has_sdk_auth = (
-                (use_vertex and (has_vertex_coords or has_api_key))
-                or use_enterprise
-                or (not use_vertex and has_api_key)
-            )
-            if not has_sdk_auth:
-                parser.error(
-                    "--backend agy-sdk requires GEMINI_API_KEY or --vertex with --project/--location "
-                    "(or use --backend agy / --backend agy-cli with `agy login`)."
-                )
-            backend: AgentBackend = AntigravitySDKBackend(agy_cfg)
+            backend: AgentBackend = AntigravitySDKBackend(agy_cfg, artifact_store=artifact_store)
         elif args.backend == "agy-cli":
-            backend = AntigravityCLIBackend(cli_cfg)
+            backend = AntigravityCLIBackend(cli_cfg, artifact_store=artifact_store)
         else:
             backend = FallbackAgentBackend(
-                primary=AntigravitySDKBackend(agy_cfg),
-                fallback=AntigravityCLIBackend(cli_cfg),
+                primary=AntigravitySDKBackend(agy_cfg, artifact_store=artifact_store),
+                fallback=AntigravityCLIBackend(cli_cfg, artifact_store=artifact_store),
             )
     else:
         backend = build_scripted_backend()
@@ -784,9 +794,16 @@ def main() -> int:
         print("FAIL: Stage 3 repair gate did not confirm a bug and reuse intact IR ≡ REF proof.")
         all_passed = False
 
+    git_sha, git_dirty = get_git_metadata(REPO_ROOT)
+    run_meta = (
+        artifact_store.manifest_metadata()
+        if artifact_store is not None
+        else {"git_sha": git_sha, "git_dirty": git_dirty}
+    )
     report = {
         "all_passed": all_passed,
         "backend": args.backend,
+        **run_meta,
         "total_wall_clock_s": round(time.perf_counter() - t_all, 3),
         "tasks": task_reports,
         "sby_baselines": [asdict(s) for s in sby_results],
@@ -794,10 +811,15 @@ def main() -> int:
         "global_audit": global_audit,
     }
 
+    json_text = json.dumps(report, indent=2)
+    md_text = _render_markdown(report)
     json_path = BENCH_DIR / "verification_report.json"
     md_path = BENCH_DIR / "verification_report.md"
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    md_path.write_text(_render_markdown(report), encoding="utf-8")
+    json_path.write_text(json_text, encoding="utf-8")
+    md_path.write_text(md_text, encoding="utf-8")
+    if artifact_store is not None:
+        artifact_store.save_text_artifact("verification_report.json", json_text)
+        artifact_store.save_text_artifact("verification_report.md", md_text)
     print(f"\nWrote reports to {json_path} and {md_path}")
     return 0 if all_passed else 1
 

@@ -10,13 +10,15 @@ Single owner for enforcing AGENTS.md Contract #2:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import inspect
 import os
 import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 ALLOWED_STD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 LRAT_AXIOM_RE = re.compile(r"^TheoremV\.[A-Za-z0-9_.']+\._native\.bv_decide\.ax_\d+_\d+$")
@@ -176,6 +178,121 @@ def parse_axiom_audit(output: str) -> Tuple[Dict[str, List[str]], Dict[str, List
         thm = m.group(1).strip()
         audited_theorems.setdefault(thm, [])
     return audited_theorems, disallowed_axioms
+
+
+@dataclass(frozen=True)
+class EdgeAuditResult:
+    """Result of Lean-side edge theorem type-check and axiom audit."""
+
+    passed: bool
+    audited_theorems: Dict[str, List[str]]
+    disallowed_axioms: Dict[str, List[str]]
+    type_check_passed: bool
+    error_message: str = ""
+
+
+def build_edge_audit_snippet(
+    *,
+    edge_module: str,
+    theorem_name: str,
+    ref_module: str,
+    ref_input_type: str,
+    lhs_module: str,
+    lhs_qualified_fn: str,
+    rhs_module: str,
+    rhs_qualified_fn: str,
+) -> str:
+    """Build a Lean 4 snippet that type-checks an edge theorem and prints its axioms."""
+    imports = list(dict.fromkeys([ref_module, lhs_module, rhs_module, edge_module]))
+    full_thm = f"{edge_module}.{theorem_name}"
+    lines = [
+        *[f"import {m}" for m in imports],
+        "",
+        f"example (inp : {ref_input_type}) : {lhs_qualified_fn} inp = {rhs_qualified_fn} inp :=",
+        f"  {full_thm} inp",
+        "",
+        f"#print axioms {full_thm}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def verify_edge_theorem(
+    lean_dir: Path,
+    *,
+    edge_module: str,
+    theorem_name: str,
+    ref_module: str,
+    ref_input_type: str,
+    lhs_module: str,
+    lhs_qualified_fn: str,
+    rhs_module: str,
+    rhs_qualified_fn: str,
+    timeout_s: float = 120.0,
+    runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
+) -> EdgeAuditResult:
+    """Verify an edge theorem's statement type and axioms in one `lake env lean --stdin` run."""
+    snippet = build_edge_audit_snippet(
+        edge_module=edge_module,
+        theorem_name=theorem_name,
+        ref_module=ref_module,
+        ref_input_type=ref_input_type,
+        lhs_module=lhs_module,
+        lhs_qualified_fn=lhs_qualified_fn,
+        rhs_module=rhs_module,
+        rhs_qualified_fn=rhs_qualified_fn,
+    )
+    cmd = ["lake", "env", "lean", "--stdin"]
+    if runner is not None:
+        sig_target = getattr(runner, "side_effect", None)
+        if not callable(sig_target):
+            sig_target = runner
+        sig = inspect.signature(sig_target)
+        if "input_text" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            res = runner(cmd, lean_dir, timeout_s, input_text=snippet)
+        else:
+            res = runner(cmd, lean_dir, timeout_s)
+    else:
+        res = subprocess.run(
+            cmd,
+            cwd=lean_dir,
+            env=lean_env(),
+            input=snippet,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+
+    combined = f"{res.stdout}\n{res.stderr}".strip()
+    audited, disallowed = parse_axiom_audit(combined)
+    full_thm = f"{edge_module}.{theorem_name}"
+    target_audited = full_thm in audited or theorem_name in audited
+    type_check_passed = res.returncode == 0
+    passed = type_check_passed and not disallowed and target_audited
+
+    err = ""
+    if not passed:
+        if not type_check_passed:
+            err = (
+                f"Theorem type check failed for {full_thm} "
+                f"(expected `∀ inp : {ref_input_type}, {lhs_qualified_fn} inp = {rhs_qualified_fn} inp`): "
+                f"{combined}"
+            )
+        else:
+            err = (
+                f"Axiom audit failed for {edge_module}: "
+                f"target={full_thm}, audited={sorted(audited.keys())}, disallowed={disallowed}"
+            )
+
+    return EdgeAuditResult(
+        passed=passed,
+        audited_theorems=audited,
+        disallowed_axioms=disallowed,
+        type_check_passed=type_check_passed,
+        error_message=err,
+    )
 
 
 def discover_proof_files(lean_src_dir: Path) -> List[Path]:
