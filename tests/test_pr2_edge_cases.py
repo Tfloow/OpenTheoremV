@@ -27,6 +27,7 @@ import pytest
 
 from agent.agy_cli_backend import (
     AGYCLIConfig,
+    AntigravityCLIBackend,
     _default_subprocess_runner,
     _extract_cli_error,
     _extract_json_payload,
@@ -36,9 +37,11 @@ from agent.agy_cli_backend import (
 from agent.llm_backend import (
     FallbackAgentBackend,
     TokenUsage,
+    build_prove_edge_prompt,
     extract_code_block,
     parse_lean_module_response,
     parse_prover_response,
+    parse_rtl_patch_response,
 )
 from agent.models import EdgeProofResult, IRNode, ProofEdge, ProverResponse
 from agent.orchestrator import emit_end_to_end_composition_lean
@@ -465,3 +468,145 @@ def test_emit_end_to_end_composition_typechecks_in_lean_for_1_to_4_edges():
         assert res.returncode == 0, f"Lean rejected emitted Eq.trans:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# 6. Structured response candidate validation & compact continuation retries
+# ---------------------------------------------------------------------------
+
+
+def test_parse_prover_response_ignores_trailing_unrelated_status_dict():
+    """An unrelated trailing dict like `{"status": "ok"}` must not shadow a valid ProverResponse."""
+    valid_lean = "import TheoremV.Ref.ShiftAddMul\ntheorem duv_eq_ir1 : True := trivial\n"
+    proof_json = json.dumps({
+        "status": "proof",
+        "lean_code": valid_lean,
+        "counterexample": None,
+        "summary": "proved cleanly",
+    })
+    raw = (
+        "Testing in /tmp/Edge.lean...\n"
+        + proof_json
+        + '\nTool exit summary: {"status": "ok", "exit_code": 0}\n'
+    )
+    resp = parse_prover_response(raw, ["a", "b"], conversation_id="conv-1")
+    assert resp.status == "proof"
+    assert resp.lean_code == valid_lean
+    assert resp.conversation_id == "conv-1"
+
+
+def test_parse_prover_response_guardrail_later_schema_verdict_overrides_earlier_draft():
+    """Guardrail: a later schema-matching error/invalid-cex verdict must NOT resurrect an earlier draft."""
+    draft_lean = "import TheoremV.Ref.ShiftAddMul\ntheorem duv_eq_ir1 : True := trivial\n"
+    earlier_draft = json.dumps({
+        "status": "proof",
+        "lean_code": draft_lean,
+        "counterexample": None,
+        "summary": "draft 1",
+    })
+    later_error = json.dumps({
+        "status": "error",
+        "lean_code": "",
+        "counterexample": None,
+        "summary": "tactic failed on final check",
+    })
+    resp_err = parse_prover_response(earlier_draft + "\n" + later_error, ["a", "b"])
+    assert resp_err.status == "error"
+    assert "tactic failed" in resp_err.summary
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    later_bad_cex = json.dumps({
+        "status": "counterexample",
+        "lean_code": "",
+        "counterexample": {"a": 999, "b": 0},
+        "summary": "out of range witness",
+    })
+    resp_cex = parse_prover_response(earlier_draft + "\n" + later_bad_cex, task.protocol.operand_ports)
+    assert resp_cex.status == "error"
+    assert "invalid counterexample" in resp_cex.summary.lower()
+
+
+def test_parse_lean_and_rtl_responses_ignore_unrelated_trailing_dicts():
+    """Unrelated trailing dicts with null/non-string `lean_code` or `rtl_code` must not shadow valid payloads."""
+    ir_json = json.dumps({"lean_code": "namespace IR1\ndef eval := 0\nend IR1", "summary": "ok"})
+    raw_ir = ir_json + '\n{"lean_code": null, "tool": "check"}\n'
+    assert parse_lean_module_response(raw_ir) == "namespace IR1\ndef eval := 0\nend IR1\n"
+
+    rtl_json = json.dumps({"rtl_code": "module fixed; endmodule", "summary": "patched"})
+    raw_rtl = rtl_json + '\n{"rtl_code": null, "tool": "verilator"}\n'
+    assert parse_rtl_patch_response(raw_rtl) == "module fixed; endmodule\n"
+
+
+def test_build_prove_edge_prompt_continuation_omits_full_sources_but_keeps_contract():
+    """Continuation retries on an existing conversation must stay compact while keeping feedback & schema."""
+    lhs_body = "namespace LHS\n-- " + ("X" * 2000) + "\ndef eval := 0\nend LHS\n"
+    rhs_body = "namespace RHS\n-- " + ("Y" * 2000) + "\ndef eval := 0\nend RHS\n"
+    lhs = IRNode("DUV", "duv", "M.DUV", "M.DUV", "eval", lean_code=lhs_body)
+    rhs = IRNode("IR1", "temporal_ir", "M.IR1", "M.IR1", "eval", lean_code=rhs_body)
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", "M.Edge_DUV_to_IR1")
+
+    full_prompt = build_prove_edge_prompt(
+        lhs, rhs, edge, operand_names=["a", "b"], structured_json=True, is_continuation=False
+    )
+    assert lhs_body in full_prompt and rhs_body in full_prompt
+
+    cont_prompt = build_prove_edge_prompt(
+        lhs,
+        rhs,
+        edge,
+        operand_names=["a", "b"],
+        feedback="type mismatch at line 42",
+        structured_json=True,
+        is_continuation=True,
+    )
+    assert lhs_body not in cont_prompt
+    assert rhs_body not in cont_prompt
+    assert "type mismatch at line 42" in cont_prompt
+    assert edge.lean_module in cont_prompt
+    assert edge.theorem_name in cont_prompt
+    assert "Return ONLY a JSON object" in cont_prompt
+
+
+def test_agy_cli_backend_uses_compact_continuation_prompt_on_retry():
+    """`AntigravityCLIBackend.prove_edge` sends full sources on attempt 1 and a compact prompt when resuming `conversation_id`."""
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    lhs_body = "namespace DUV\n-- " + ("A" * 1500) + "\ndef eval := 0\nend DUV\n"
+    rhs_body = "namespace IR1\n-- " + ("B" * 1500) + "\ndef eval := 0\nend IR1\n"
+    lhs = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval", lean_code=lhs_body)
+    rhs = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval", lean_code=rhs_body)
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+
+    captured_prompts: List[str] = []
+
+    async def fake_runner(cmd: List[str], cwd: Path, timeout_s: float) -> Tuple[int, str, str]:
+        print_arg = next(arg for arg in cmd if arg.startswith("--print="))
+        captured_prompts.append(print_arg[len("--print="):])
+        payload = json.dumps({
+            "event": "result",
+            "conversation_id": "conv-prover-1",
+            "result": {
+                "response": json.dumps({
+                    "status": "proof",
+                    "lean_code": "import TheoremV.Ref.ShiftAddMul\ntheorem duv_eq_ir1 : True := trivial\n",
+                    "counterexample": None,
+                    "summary": "ok",
+                }),
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        })
+        return 0, payload + "\n", ""
+
+    async def _run():
+        backend = AntigravityCLIBackend(config=AGYCLIConfig(), runner=fake_runner)
+        async with backend.open_session(task, REPO_ROOT / "lean") as session:
+            await session.prove_edge(task, lhs, rhs, edge, attempt=1)
+            await session.prove_edge(
+                task, lhs, rhs, edge, feedback="lake build failed: unknown tactic", conversation_id="conv-prover-1", attempt=2
+            )
+
+    asyncio.run(_run())
+    assert len(captured_prompts) == 2
+    assert lhs_body in captured_prompts[0] and rhs_body in captured_prompts[0]
+    assert lhs_body not in captured_prompts[1] and rhs_body not in captured_prompts[1]
+    assert "unknown tactic" in captured_prompts[1]
+

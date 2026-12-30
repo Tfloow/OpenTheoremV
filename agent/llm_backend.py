@@ -22,7 +22,7 @@ import re
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from agent.models import BugConfirmationResult, IRNode, ProofEdge, ProverResponse, VerificationTask
 
@@ -330,19 +330,18 @@ def _looks_like_bare_lean(text: str) -> bool:
     return _looks_like_lean_code(text)
 
 
-def _try_parse_json_object(raw: str, *, required_keys: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+def _iter_json_candidates(raw: str) -> Iterator[Dict[str, Any]]:
+    """Yield JSON dict candidates in priority order: whole JSON, closed fences (last-first), raw_decode (last-first)."""
     stripped = raw.strip()
     if not stripped:
-        return None
-
-    def _matches(obj: Dict[str, Any]) -> bool:
-        return not required_keys or any(k in obj for k in required_keys)
+        return
 
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
-            if isinstance(obj, dict) and _matches(obj):
-                return obj
+            if isinstance(obj, dict):
+                yield obj
+                return
         except json.JSONDecodeError:
             pass
 
@@ -354,12 +353,12 @@ def _try_parse_json_object(raw: str, *, required_keys: Sequence[str] = ()) -> Op
             continue
         try:
             obj = json.loads(candidate)
-            if isinstance(obj, dict) and _matches(obj):
-                return obj
+            if isinstance(obj, dict):
+                yield obj
         except json.JSONDecodeError:
             continue
 
-    # Fallback: scan for trailing/multi-line JSON objects (e.g. `agy --output-format stream-json
+    # Fallback: scan for embedded/multi-line JSON objects (e.g. `agy --output-format stream-json
     # --json-schema` responses with mid-turn progress prose or duplicate newline-separated JSON).
     decoder = json.JSONDecoder()
     found: List[Dict[str, Any]] = []
@@ -373,11 +372,21 @@ def _try_parse_json_object(raw: str, *, required_keys: Sequence[str] = ()) -> Op
         except json.JSONDecodeError:
             idx = pos + 1
             continue
-        if isinstance(obj, dict) and _matches(obj):
+        if isinstance(obj, dict):
             found.append(obj)
         idx = end
-    if found:
-        return found[-1]
+    for obj in reversed(found):
+        yield obj
+
+
+def _select_json_object(
+    raw: str,
+    predicate: Callable[[Dict[str, Any]], bool],
+) -> Optional[Dict[str, Any]]:
+    """Return the highest-priority / latest JSON dict candidate satisfying `predicate`."""
+    for obj in _iter_json_candidates(raw):
+        if predicate(obj):
+            return obj
     return None
 
 
@@ -433,8 +442,8 @@ def parse_prover_response(
     letting them overwrite `.lean` proof files or trigger false bug reports.
     """
     operand_names, _ = _normalize_operand_bounds(operand_specs)
-    obj = _try_parse_json_object(raw, required_keys=("status",))
-    if obj is not None and obj.get("status") in ("proof", "counterexample", "error"):
+    obj = _select_json_object(raw, lambda o: o.get("status") in ("proof", "counterexample", "error"))
+    if obj is not None:
         status = str(obj["status"])
         summary = str(obj.get("summary") or "")
         if status == "counterexample":
@@ -501,12 +510,9 @@ def parse_prover_response(
 
 def parse_lean_module_response(raw: str) -> str:
     """Parse structured JSON or strict ```lean``` IR module output (never raw prose)."""
-    obj = _try_parse_json_object(raw, required_keys=("lean_code",))
+    obj = _select_json_object(raw, lambda o: isinstance(o.get("lean_code"), str))
     if obj is not None:
-        raw_lc = obj.get("lean_code")
-        if isinstance(raw_lc, str):
-            return _unwrap_lean_field(raw_lc)
-        return ""
+        return _unwrap_lean_field(obj["lean_code"])
     strict_lean = extract_code_block(raw, "lean", strict_lang=True)
     if strict_lean and _looks_like_lean_code(strict_lean):
         return strict_lean
@@ -526,12 +532,9 @@ def _looks_like_rtl(text: str) -> bool:
 
 def parse_rtl_patch_response(raw: str) -> str:
     """Parse structured JSON or fenced RTL patch output (never raw JSON or prose refusals)."""
-    obj = _try_parse_json_object(raw, required_keys=("rtl_code",))
+    obj = _select_json_object(raw, lambda o: isinstance(o.get("rtl_code"), str))
     if obj is not None:
-        rtl_val = obj.get("rtl_code")
-        if not isinstance(rtl_val, str):
-            return ""
-        code = rtl_val.strip()
+        code = obj["rtl_code"].strip()
         if not code:
             return ""
         if code.startswith("```"):
@@ -645,6 +648,7 @@ def build_prove_edge_prompt(
     feedback: Optional[str] = None,
     structured_json: bool = False,
     forbid_canonical_writes: bool = False,
+    is_continuation: bool = False,
 ) -> str:
     tool_hint = (
         "Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
@@ -680,6 +684,15 @@ def build_prove_edge_prompt(
         if feedback
         else ""
     )
+    sources_block = (
+        "(LHS/RHS Lean sources were already provided earlier in this conversation; "
+        "reuse them and fix the error above.)\n"
+        if is_continuation
+        else (
+            f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
+            f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
+        )
+    )
     return (
         f"Write a complete Lean 4 proof module `{edge.lean_module}`.\n"
         f"Wrap theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
@@ -689,8 +702,7 @@ def build_prove_edge_prompt(
         f"{write_hint}"
         f"{output_hint}"
         f"{feedback_block}"
-        f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
-        f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
+        f"{sources_block}"
     )
 
 
