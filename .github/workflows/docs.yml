@@ -1,0 +1,35 @@
+name: Docs Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+  pull_request:
+    paths:
+      - "docs/**"
+
+jobs:
+  build-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Graphviz (for offline SVG architecture diagrams)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y graphviz
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python environment with docs dependency group
+        run: uv sync --frozen --group docs
+
+      - name: Verify documentation source-index consistency
+        run: uv run --group docs pytest -v tests/test_docs_index.py
+
+      - name: Build Sphinx HTML documentation (warnings as errors)
+        run: uv run --group docs sphinx-build -b html -W --keep-going docs docs/_build/html
