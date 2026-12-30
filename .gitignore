@@ -18,3 +18,4 @@ obj_dir/
 *.ghw
 work-obj08.cf
 results.xml
+runs/
