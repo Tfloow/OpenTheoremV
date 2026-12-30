@@ -1415,3 +1415,37 @@ def test_prover_typeerror_and_cancel_cleanup_and_traces_and_artifacts():
                 assert "no valid Lean module" in (rep2.error or "")
 
     asyncio.run(_run())
+
+
+def test_emit_end_to_end_composition_parenthesizes_three_and_four_edge_chains():
+    from agent.orchestrator import emit_end_to_end_composition_lean
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ir_s4 = IRNode("IR_sub_4", "spec_ir", f"{task.proof_namespace}.IR_sub_4", f"{task.proof_namespace}.IR_sub_4", "eval")
+    ir_s3 = IRNode("IR_sub_3", "spec_ir", f"{task.proof_namespace}.IR_sub_3", f"{task.proof_namespace}.IR_sub_3", "eval")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+
+    def _edges_for(chain: list[IRNode]) -> list[ProofEdge]:
+        return [
+            ProofEdge(
+                lhs.node_id,
+                rhs.node_id,
+                f"{lhs.node_id.lower()}_eq_{rhs.node_id.lower()}",
+                f"{task.proof_namespace}.Edge_{lhs.node_id}_to_{rhs.node_id}",
+            )
+            for lhs, rhs in zip(chain[:-1], chain[1:])
+        ]
+
+    # 3-edge chain (e.g. after 1 subdivision: DUV ≡ IR_sub_3 ≡ IR1 ≡ REF)
+    chain3 = [duv, ir_s3, ir1, ref]
+    _, _, code3 = emit_end_to_end_composition_lean(task, chain3, _edges_for(chain3))
+    assert "Eq.trans Eq.trans" not in code3
+    assert "  exact Eq.trans (Eq.trans h0 h1) h2" in code3
+
+    # 4-edge chain (e.g. after 2 subdivisions: DUV ≡ IR_sub_4 ≡ IR_sub_3 ≡ IR1 ≡ REF)
+    chain4 = [duv, ir_s4, ir_s3, ir1, ref]
+    _, _, code4 = emit_end_to_end_composition_lean(task, chain4, _edges_for(chain4))
+    assert "Eq.trans Eq.trans" not in code4
+    assert "  exact Eq.trans (Eq.trans (Eq.trans h0 h1) h2) h3" in code4

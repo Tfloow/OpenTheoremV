@@ -165,7 +165,7 @@ def emit_end_to_end_composition_lean(
     else:
         chain_expr = "h0"
         for idx in range(1, len(edges)):
-            chain_expr = f"Eq.trans ({chain_expr}) h{idx}"
+            chain_expr = f"Eq.trans ({chain_expr}) h{idx}" if idx > 1 else f"Eq.trans {chain_expr} h{idx}"
         lines.append(f"  exact {chain_expr}")
 
     lines.extend([
