@@ -45,6 +45,16 @@ def get_git_metadata(repo_root: Path) -> Tuple[str, bool]:
         return "unknown", False
 
 
+def _contained_path(root: Path, rel: str, *, what: str) -> Path:
+    """Return `root / rel`, raising `ValueError` if it is absolute or resolves outside `root`."""
+    if Path(rel).is_absolute():
+        raise ValueError(f"{what} must be relative to {root}: {rel!r}")
+    candidate = root / rel
+    if not candidate.resolve().is_relative_to(root.resolve()) or candidate.resolve() == root.resolve():
+        raise ValueError(f"{what} escapes {root}: {rel!r}")
+    return candidate
+
+
 class RunArtifactStore:
     """Thread-safe owner of a single verification run's logs, traces, and reports."""
 
@@ -62,7 +72,7 @@ class RunArtifactStore:
         runs_root.mkdir(parents=True, exist_ok=True)
         if run_id is not None:
             self.run_id: str = run_id
-            self.run_dir: Path = runs_root / self.run_id
+            self.run_dir: Path = _contained_path(runs_root, run_id, what="run_id")
             self.run_dir.mkdir(parents=True, exist_ok=True)
         else:
             base_id = f"{now.strftime('%Y%m%d_%H%M%S_%f')}_{self.git_sha}"
@@ -90,8 +100,11 @@ class RunArtifactStore:
                 fh.write(line + "\n")
 
     def save_text_artifact(self, rel_name: str, content: str) -> Path:
-        """Save a diagnostic text artifact (e.g. failed Lean draft) inside `run_dir`."""
-        dst = self.run_dir / rel_name
+        """Save a diagnostic text artifact (e.g. failed Lean draft) inside `run_dir`.
+
+        Raises `ValueError` if `rel_name` is absolute or escapes `run_dir` via `..`.
+        """
+        dst = _contained_path(self.run_dir, rel_name, what="artifact name")
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(content, encoding="utf-8")
         return dst

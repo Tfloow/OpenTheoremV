@@ -393,6 +393,33 @@ def _unwrap_lean_field(code: str) -> str:
     return ""
 
 
+def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Optional[str]:
+    """Return why `cex_raw` is not a valid `{operand: unsigned int}` witness, or `None` if valid.
+
+    Single owner of counterexample validation for parsed JSON text and for
+    backends that return `ProverResponse` objects directly, so neither path can
+    route wrong-named, missing, extra, negative, bool, or out-of-width operands
+    into cocotb bug triage.
+    """
+    if not isinstance(cex_raw, dict):
+        return f"counterexample is {type(cex_raw).__name__}, expected an object"
+    operand_names, max_vals = _normalize_operand_bounds(operand_specs)
+    extra_keys = sorted(str(k) for k in set(cex_raw.keys()) - set(operand_names))
+    if extra_keys:
+        return f"unexpected operand keys {extra_keys}"
+    for name in operand_names:
+        if name not in cex_raw:
+            return f"missing operand {name!r}"
+        val = cex_raw[name]
+        if isinstance(val, bool) or not isinstance(val, int):
+            return f"non-integer operand {name!r}={val!r}"
+        if val < 0:
+            return f"negative operand {name}={val}"
+        if name in max_vals and val > max_vals[name]:
+            return f"operand {name}={val} exceeds max {max_vals[name]}"
+    return None
+
+
 def parse_prover_response(
     raw: str,
     operand_specs: Sequence[Any],
@@ -405,7 +432,7 @@ def parse_prover_response(
     non-string `lean_code`, and out-of-range counterexample operands instead of
     letting them overwrite `.lean` proof files or trigger false bug reports.
     """
-    operand_names, max_vals = _normalize_operand_bounds(operand_specs)
+    operand_names, _ = _normalize_operand_bounds(operand_specs)
     obj = _try_parse_json_object(raw, required_keys=("status",))
     if obj is not None and obj.get("status") in ("proof", "counterexample", "error"):
         status = str(obj["status"])
@@ -413,28 +440,11 @@ def parse_prover_response(
         if status == "counterexample":
             cex_raw = obj.get("counterexample")
             if isinstance(cex_raw, dict):
-                cex: Dict[str, int] = {}
-                invalid_reason: Optional[str] = None
-                extra_keys = sorted(set(cex_raw.keys()) - set(operand_names))
-                if extra_keys:
-                    invalid_reason = f"unexpected operand keys {extra_keys}"
-                else:
-                    for name in operand_names:
-                        val = cex_raw.get(name)
-                        if isinstance(val, bool) or not isinstance(val, int):
-                            invalid_reason = f"non-integer operand {name!r}={val!r}"
-                            break
-                        if val < 0:
-                            invalid_reason = f"negative operand {name}={val}"
-                            break
-                        if name in max_vals and val > max_vals[name]:
-                            invalid_reason = f"operand {name}={val} exceeds max {max_vals[name]}"
-                            break
-                        cex[name] = val
-                if invalid_reason is None and (not operand_names or len(cex) == len(operand_names)):
+                invalid_reason = validate_counterexample(cex_raw, operand_specs)
+                if invalid_reason is None:
                     return ProverResponse(
                         status="counterexample",
-                        counterexample=cex,
+                        counterexample={name: int(cex_raw[name]) for name in operand_names},
                         summary=summary,
                         conversation_id=conversation_id,
                     )
@@ -505,6 +515,15 @@ def parse_lean_module_response(raw: str) -> str:
     return ""
 
 
+_VERILOG_MODULE_RE = re.compile(r"(?ms)^[ \t]*module[ \t]+[A-Za-z_]\w*.*\bendmodule\b")
+_VHDL_ENTITY_RE = re.compile(r"(?im)^[ \t]*entity[ \t]+[A-Za-z]\w*[ \t]+is\b")
+
+
+def _looks_like_rtl(text: str) -> bool:
+    """True only for complete Verilog/SystemVerilog modules or VHDL entities (never JSON/prose)."""
+    return bool(_VERILOG_MODULE_RE.search(text) or _VHDL_ENTITY_RE.search(text))
+
+
 def parse_rtl_patch_response(raw: str) -> str:
     """Parse structured JSON or fenced RTL patch output (never raw JSON or prose refusals)."""
     obj = _try_parse_json_object(raw, required_keys=("rtl_code",))
@@ -517,16 +536,14 @@ def parse_rtl_patch_response(raw: str) -> str:
             return ""
         if code.startswith("```"):
             blocks = _scan_fenced_blocks(code)
-            if blocks:
-                body = blocks[-1][1].strip()
-                return body + "\n" if body else ""
+            if blocks and _looks_like_rtl(blocks[-1][1]):
+                return blocks[-1][1].strip() + "\n"
             return ""
-        return code + "\n"
+        return code + "\n" if _looks_like_rtl(code) else ""
     blocks = _scan_fenced_blocks(raw)
-    closed = [b for b in blocks if b[2]]
+    closed = [b for b in blocks if b[2] and b[0] != "json" and _looks_like_rtl(b[1])]
     if closed:
-        body = closed[-1][1].strip()
-        return body + "\n" if body else ""
+        return closed[-1][1].strip() + "\n"
     return ""
 
 
@@ -854,6 +871,8 @@ class _FallbackSession:
         self._fallback_cm: Optional[AbstractAsyncContextManager[AgentSession]] = None
         self._fallback_session: Optional[AgentSession] = None
         self._fallback_lock = asyncio.Lock()
+        # Conversation IDs are backend-specific: never resume a primary ID in the fallback.
+        self._primary_conversation_ids: set = set()
         self.using_fallback: bool = primary_session is None
         self.fallback_reason: Optional[str] = fallback_reason
 
@@ -919,7 +938,12 @@ class _FallbackSession:
         if not self.using_fallback and self._primary is not None:
             try:
                 p_kwargs = _filter_prove_edge_kwargs(self._primary, kwargs)
-                return await self._primary.prove_edge(task, lhs, rhs, edge, **p_kwargs)
+                result = await self._primary.prove_edge(task, lhs, rhs, edge, **p_kwargs)
+                resp = result[0] if isinstance(result, tuple) and result else None
+                primary_conv = getattr(resp, "conversation_id", None)
+                if primary_conv:
+                    self._primary_conversation_ids.add(primary_conv)
+                return result
             except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -927,6 +951,8 @@ class _FallbackSession:
                 self.fallback_reason = f"{type(exc).__name__}: {exc}"
                 logger.warning("Primary backend failed in prove_edge (%s); falling back to CLI backend.", exc)
         fb = await self._get_fallback()
+        if conversation_id in self._primary_conversation_ids:
+            kwargs.pop("conversation_id", None)
         fb_kwargs = _filter_prove_edge_kwargs(fb, kwargs)
         return await fb.prove_edge(task, lhs, rhs, edge, **fb_kwargs)
 

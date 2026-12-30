@@ -166,7 +166,10 @@ def test_extract_cli_error_and_parse_output_edge_cases():
 
 def test_subagent_prover_routes_empty_counterexample_dict_instead_of_retrying():
     """A structured counterexample with `{}` (valid for a 0-operand circuit) must route as counterexample."""
-    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    import dataclasses
+
+    base = build_phase2_tasks(soundness_cycles=10_000)[0]
+    task = dataclasses.replace(base, protocol=dataclasses.replace(base.protocol, operand_ports=()))
     duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
     ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval")
     edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_EmptyCex")

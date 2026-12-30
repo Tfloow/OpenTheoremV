@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from agent.llm_backend import AgentSession, TokenUsage
+from agent.llm_backend import AgentSession, TokenUsage, validate_counterexample
 from agent.models import EdgeProofResult, IRNode, ProofEdge, ProverResponse, VerificationTask
 from verification.proof_audit import (
     count_theorems,
@@ -56,11 +56,15 @@ def extract_counterexample_from_lean_output(
         name_lookup[f"in_{n}"] = n
 
     lines = output.splitlines()
-    start_idx = 0
+    start_idx: Optional[int] = None
     for i, line in enumerate(lines):
         if "found a counterexample" in line.lower():
             start_idx = i + 1
             break
+    if start_idx is None:
+        # No bv_decide witness block: `var = val` lines elsewhere (goal displays, `#eval`
+        # output) are never a counterexample and must not short-circuit tactic retries.
+        return None
 
     found: Dict[str, int] = {}
     started_block = False
@@ -156,8 +160,9 @@ async def _prove_single_edge(
 
     Supports bounded tactic-error retries (`max_edge_retries`) by feeding Lean
     compiler diagnostics back to the prover (continuing the same prover
-    conversation when supported). Cleans up broken `.lean` files on terminal
-    failure so failed drafts never poison global audits.
+    conversation when supported). On terminal failure, removes drafts this call
+    created and restores any pre-existing file at the edge module path, so failed
+    drafts never poison global audits and previously committed proofs survive.
     """
     if edge.fingerprint and edge.fingerprint in proof_cache:
         cached = proof_cache[edge.fingerprint]
@@ -192,6 +197,7 @@ async def _prove_single_edge(
         prover_conv_id: Optional[str] = None
         max_attempts = max(1, 1 + max_edge_retries)
         proof_path = module_to_lean_path(lean_dir, edge.lean_module)
+        prior_proof: Optional[str] = proof_path.read_text(encoding="utf-8") if proof_path.is_file() else None
         supported_kwargs = _prove_edge_supported_kwargs(session)
         proved = False
 
@@ -274,6 +280,30 @@ async def _prove_single_edge(
 
                 # Structured counterexample reported directly by the prover -> triage via Lean + cocotb
                 if resp.status == "counterexample" and resp.counterexample is not None:
+                    op_specs = list(task.protocol.operand_ports)
+                    cex_invalid = validate_counterexample(resp.counterexample, op_specs)
+                    if cex_invalid is not None:
+                        last_err = (
+                            f"Prover reported invalid counterexample ({cex_invalid}); expected unsigned "
+                            f"integers for operands {[p.name for p in op_specs]}."
+                        )
+                        logger.warning("[edge %s] attempt %d/%d: %s", edge.edge_key, attempt, max_attempts, last_err)
+                        if attempt < max_attempts:
+                            continue
+                        return (
+                            EdgeProofResult(
+                                edge_key=edge.edge_key,
+                                status="error",
+                                theorem_name=edge.theorem_name,
+                                lean_module=edge.lean_module,
+                                build_s=round(total_build_s, 3),
+                                elapsed_s=round(time.perf_counter() - t0, 3),
+                                tokens_used=total_usage.total,
+                                error_message=last_err,
+                                attempts=attempt,
+                            ),
+                            total_usage,
+                        )
                     logger.info(
                         "[edge %s] prover reported counterexample %s on attempt %d",
                         edge.edge_key,
@@ -525,7 +555,11 @@ async def _prove_single_edge(
             )
         finally:
             if not proved:
-                proof_path.unlink(missing_ok=True)
+                if prior_proof is not None:
+                    proof_path.parent.mkdir(parents=True, exist_ok=True)
+                    proof_path.write_text(prior_proof, encoding="utf-8")
+                else:
+                    proof_path.unlink(missing_ok=True)
 
 
 async def prove_edges_parallel(
