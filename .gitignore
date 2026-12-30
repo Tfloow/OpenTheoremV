@@ -24,8 +24,3 @@ results.xml
 artifacts/
 runs/
 repaired/
-
-# Newly generated / agent-produced Lean proofs and models
-# (Already-tracked baseline files remain tracked; use `git add -f` to commit new milestones.)
-lean/TheoremV/Proofs/
-lean/TheoremV/Generated/
