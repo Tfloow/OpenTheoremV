@@ -254,7 +254,7 @@ html.light .yue table td {
   margin: 0 auto;
 }
 
-/* API object headers */
+/* API object headers: preserve Shibuya's -2.4rem hanging text-indent on dt.sig */
 html.light dl.py > dt {
   background-color: var(--surface);
   border-top: var(--rule-strong) solid var(--border-strong);
@@ -262,5 +262,5 @@ html.light dl.py > dt {
   border-right: var(--rule-thin) solid var(--border);
   border-bottom: var(--rule-thin) solid var(--border);
   border-radius: var(--radius-control);
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-2) calc(var(--space-3) + 2.4rem);
 }
