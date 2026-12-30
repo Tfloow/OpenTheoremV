@@ -610,3 +610,141 @@ def test_agy_cli_backend_uses_compact_continuation_prompt_on_retry():
     assert lhs_body not in captured_prompts[1] and rhs_body not in captured_prompts[1]
     assert "unknown tactic" in captured_prompts[1]
 
+
+def test_parse_responses_respect_document_order_between_fenced_and_unfenced_json():
+    """Later unfenced schema-matching verdicts/payloads must override earlier fenced JSON drafts."""
+    draft_lean = "import TheoremV.Ref.ShiftAddMul\ntheorem duv_eq_ir1 : True := trivial\n"
+    fenced_proof = "```json\n" + json.dumps({
+        "status": "proof",
+        "lean_code": draft_lean,
+        "counterexample": None,
+        "summary": "draft 1",
+    }) + "\n```"
+
+    later_error = json.dumps({
+        "status": "error",
+        "lean_code": "",
+        "counterexample": None,
+        "summary": "tactic failed on final check",
+    })
+    resp_err = parse_prover_response(fenced_proof + "\n" + later_error, ["a", "b"])
+    assert resp_err.status == "error"
+    assert "tactic failed" in resp_err.summary
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    later_bad_cex = json.dumps({
+        "status": "counterexample",
+        "lean_code": "",
+        "counterexample": {"a": 999, "b": 0},
+        "summary": "out of range witness",
+    })
+    resp_cex = parse_prover_response(fenced_proof + "\n" + later_bad_cex, task.protocol.operand_ports)
+    assert resp_cex.status == "error"
+    assert "invalid counterexample" in resp_cex.summary.lower()
+
+    later_proof = json.dumps({
+        "status": "proof",
+        "lean_code": draft_lean,
+        "counterexample": None,
+        "summary": "fixed final proof",
+    })
+    resp_ok = parse_prover_response(fenced_proof + "\n" + later_proof, ["a", "b"])
+    assert resp_ok.status == "proof"
+    assert resp_ok.summary == "fixed final proof"
+
+    fenced_ir = "```json\n" + json.dumps({"lean_code": "namespace IR1\ndef eval := 1\nend IR1", "summary": "v1"}) + "\n```"
+    unfenced_ir = json.dumps({"lean_code": "namespace IR1\ndef eval := 0\nend IR1", "summary": "v2"})
+    assert parse_lean_module_response(fenced_ir + "\n" + unfenced_ir) == "namespace IR1\ndef eval := 0\nend IR1\n"
+
+    fenced_rtl = "```json\n" + json.dumps({"rtl_code": "module buggy; endmodule", "summary": "v1"}) + "\n```"
+    unfenced_rtl = json.dumps({"rtl_code": "module fixed; endmodule", "summary": "v2"})
+    assert parse_rtl_patch_response(fenced_rtl + "\n" + unfenced_rtl) == "module fixed; endmodule\n"
+
+
+def test_parse_responses_reject_trailing_non_schema_empty_and_non_code_dicts():
+    """Trailing non-schema dicts and empty/non-code payload strings must not shadow valid outputs."""
+    valid_lean = "import TheoremV.Ref.ShiftAddMul\ntheorem duv_eq_ir1 : True := trivial\n"
+    proof_json = json.dumps({
+        "status": "proof",
+        "lean_code": valid_lean,
+        "counterexample": None,
+        "summary": "proved cleanly",
+    })
+    for trailing in (
+        '{"status": "error", "exit_code": 1, "tool": "rm"}',
+        '{"status": "proof", "exit_code": 0}',
+    ):
+        resp = parse_prover_response(proof_json + "\n" + trailing, ["a", "b"])
+        assert resp.status == "proof"
+        assert resp.summary == "proved cleanly"
+
+    ir_json = json.dumps({"lean_code": "namespace IR1\ndef eval := 0\nend IR1", "summary": "ok"})
+    for trailing in (
+        '{"lean_code": "", "tool": "check"}',
+        '{"lean_code": "error: syntax error at line 1", "tool": "check"}',
+        '{"lean_code": "", "summary": "failed"}',
+    ):
+        assert parse_lean_module_response(ir_json + "\n" + trailing) == "namespace IR1\ndef eval := 0\nend IR1\n"
+
+    rtl_json = json.dumps({"rtl_code": "module fixed; endmodule", "summary": "patched"})
+    for trailing in (
+        '{"rtl_code": "", "tool": "verilator"}',
+        '{"rtl_code": "none", "tool": "verilator"}',
+        '{"rtl_code": "", "summary": "failed"}',
+    ):
+        assert parse_rtl_patch_response(rtl_json + "\n" + trailing) == "module fixed; endmodule\n"
+
+
+def test_parse_prover_response_ignores_json_inside_lean_code_fence():
+    """Docstring JSON examples inside a ```lean``` block must not be parsed as prover verdicts."""
+    lean_with_doc_json = (
+        "import TheoremV.Ref.ShiftAddMul\n"
+        '/-! Example witness: {"status": "counterexample", "lean_code": "", "counterexample": {"a": 1, "b": 2}, "summary": "doc"} -/\n'
+        "theorem duv_eq_ir1 : True := trivial\n"
+    )
+    raw = "```lean\n" + lean_with_doc_json + "```\n"
+    resp = parse_prover_response(raw, ["a", "b"])
+    assert resp.status == "proof"
+    assert resp.lean_code == lean_with_doc_json
+
+
+def test_agy_cli_backend_empty_conversation_id_keeps_full_sources():
+    """Empty `conversation_id=''` omits `--conversation`, so it must send full LHS/RHS sources."""
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    lhs_body = "namespace DUV\ndef eval := 0\nend DUV\n"
+    rhs_body = "namespace IR1\ndef eval := 0\nend IR1\n"
+    lhs = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval", lean_code=lhs_body)
+    rhs = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval", lean_code=rhs_body)
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+
+    captured_cmds: List[List[str]] = []
+
+    async def fake_runner(cmd: List[str], cwd: Path, timeout_s: float) -> Tuple[int, str, str]:
+        captured_cmds.append(cmd)
+        payload = json.dumps({
+            "event": "result",
+            "conversation_id": "conv-new",
+            "result": {
+                "response": json.dumps({
+                    "status": "proof",
+                    "lean_code": "import TheoremV.Ref.ShiftAddMul\ntheorem duv_eq_ir1 : True := trivial\n",
+                    "counterexample": None,
+                    "summary": "ok",
+                }),
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        })
+        return 0, payload + "\n", ""
+
+    async def _run():
+        backend = AntigravityCLIBackend(config=AGYCLIConfig(), runner=fake_runner)
+        async with backend.open_session(task, REPO_ROOT / "lean") as session:
+            await session.prove_edge(task, lhs, rhs, edge, feedback="err", conversation_id="", attempt=2)
+
+    asyncio.run(_run())
+    cmd = captured_cmds[0]
+    assert "--conversation" not in cmd
+    prompt = next(arg for arg in cmd if arg.startswith("--print="))[len("--print="):]
+    assert lhs_body in prompt and rhs_body in prompt
+    assert "already provided earlier in this conversation" not in prompt
+
