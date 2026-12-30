@@ -10,3 +10,4 @@
 - `2aec6d6`: chore(deps): add uv docs dependency group for Sphinx and Shibuya
 - `dff4dfb`: update(agents): synchronize change using a changelog
 - 30-12-2026 23:12: Hardened structured JSON response parsing (`_iter_json_candidates` / `_select_json_object`) in `agent/llm_backend.py` so trailing unrelated JSON dicts cannot shadow valid prover, IR, or RTL patch payloads while preserving latest schema-matching verdicts; added compact continuation retry prompts (`is_continuation=True`) in `build_prove_edge_prompt` and `agent/agy_cli_backend.py` to avoid re-inlining full LHS/RHS Lean sources when resuming a prover conversation; added TDD regression and guardrail tests in `tests/test_pr2_edge_cases.py`.
+- 31-12-2026 00:28: Documented newly audited code behaviors, edge cases, and missing guards across `docs/architecture/compiler.rst`, `docs/architecture/verification.rst`, and `docs/architecture/agent.rst` (verified Sphinx build with `-W --keep-going`, 0 warnings).
