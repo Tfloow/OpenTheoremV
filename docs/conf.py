@@ -37,9 +37,10 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "_generated/cell_registr
 # Keep builds 100% offline-reproducible with local Graphviz SVG rendering
 graphviz_output_format = "svg"
 graphviz_dot_args = [
-    "-Gfontname=Inter,Helvetica,Arial,sans-serif",
-    "-Nfontname=Inter,Helvetica,Arial,sans-serif",
-    "-Efontname=Inter,Helvetica,Arial,sans-serif",
+    "-Gfontname=IBM Plex Sans,Helvetica Neue,Helvetica,Arial,sans-serif",
+    "-Gbgcolor=transparent",
+    "-Nfontname=IBM Plex Sans,Helvetica Neue,Helvetica,Arial,sans-serif",
+    "-Efontname=IBM Plex Sans,Helvetica Neue,Helvetica,Arial,sans-serif",
 ]
 
 # Autodoc / Autosummary configuration
@@ -57,16 +58,18 @@ napoleon_numpy_docstring = False
 napoleon_use_param = True
 napoleon_use_rtype = True
 
-# -- HTML theme (Shibuya) ----------------------------------------------------
+# -- HTML theme (Shibuya + Braun override) -----------------------------------
 
 html_theme = "shibuya"
-html_title = "TheoremV Documentation"
+html_title = "TheoremV documentation"
+html_static_path = ["_static"]
+html_css_files = ["braun.css"]
 html_theme_options = {
-    "accent_color": "blue",
+    "accent_color": "tomato",
     "toctree_collapse": False,
     "nav_links": [
         {"title": "Architecture", "url": "architecture/index"},
-        {"title": "Lean 4 Layer", "url": "lean/index"},
+        {"title": "Lean 4 layer", "url": "lean/index"},
         {"title": "Python API", "url": "api/index"},
     ],
 }

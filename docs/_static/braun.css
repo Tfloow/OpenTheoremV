@@ -1,0 +1,266 @@
+/* Braun-inspired industrial design override for Shibuya */
+
+:root {
+  /* Warm matte surfaces (uncoated paper and light stone) */
+  --bg: #F4F1EA;
+  --surface: #EAE6DC;
+  --surface-raised: #F9F7F2;
+
+  /* Ink and structural rules */
+  --ink: #1C1B19;
+  --ink-secondary: #58554E;
+  --ink-muted: #7C786F;
+  --border: #D2CDC2;
+  --border-strong: #1C1B19;
+
+  /* Functional hardware accents (state and action only) */
+  --accent-signal: #D94E1F;
+  --accent-confirm: #2E6B4E;
+  --accent-alert: #B82E24;
+
+  /* Typography */
+  --font-sans: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.5rem;
+  --leading-tight: 1.25;
+  --leading-base: 1.5;
+
+  /* 8px spatial scale */
+  --space-1: 0.25rem;  /* 4px */
+  --space-2: 0.5rem;   /* 8px */
+  --space-3: 1rem;     /* 16px */
+  --space-4: 1.5rem;   /* 24px */
+  --space-5: 2rem;     /* 32px */
+  --space-6: 3rem;     /* 48px */
+  --space-7: 4rem;     /* 64px */
+  --space-8: 6rem;     /* 96px */
+
+  /* Geometry */
+  --radius-control: 2px;
+  --rule-thin: 1px;
+  --rule-strong: 2px;
+  --stroke-icon: 1.5px;
+  --measure: 66ch;
+  --max-width: 1120px;
+  --sidebar-width: 21rem;
+  --chart-height: 26rem;
+
+  /* Mechanical motion */
+  --transition-fast: 120ms ease-out;
+
+  /* Shibuya typography bindings */
+  --sy-f-sys: var(--font-sans);
+  --sy-f-heading: var(--font-sans);
+  --sy-f-text: var(--font-sans);
+  --sy-f-mono: var(--font-mono);
+}
+
+/* Light mode: warm matte Braun paper and stone */
+html.light {
+  --sy-c-background: var(--bg);
+  --sy-c-background-contrast: var(--ink);
+  --sy-c-background-dropback: rgba(244, 241, 234, 0.92);
+  --sy-c-surface: var(--surface);
+  --sy-c-overlay: var(--surface-raised);
+  --sy-c-text: var(--ink);
+  --sy-c-heading: var(--ink);
+  --sy-c-bold: var(--ink);
+  --sy-c-light: var(--ink-muted);
+  --sy-c-border: var(--border);
+  --sy-c-divider: var(--border);
+  --sy-c-link: var(--accent-signal);
+  --sy-c-link-hover: var(--ink);
+  --sy-c-foot-background: var(--surface);
+  --sy-c-foot-divider: var(--border);
+  --sy-c-foot-text: var(--ink-secondary);
+
+  /* Accent scale mapped to Braun signal orange */
+  --accent-9: var(--accent-signal);
+  --accent-10: #BF4318;
+  --accent-11: #A13813;
+  --accent-a2: rgba(217, 78, 31, 0.06);
+  --accent-a3: rgba(217, 78, 31, 0.12);
+  --accent-a11: var(--ink);
+
+  /* Typography & inline elements (Yue) */
+  --yue-c-text: var(--ink);
+  --yue-c-heading: var(--ink);
+  --yue-c-bold: var(--ink);
+  --yue-c-link-1: var(--ink);
+  --yue-c-link-2: var(--accent-signal);
+  --yue-c-link-border: var(--accent-signal);
+  --yue-c-hr: var(--border);
+  --yue-c-caption: var(--ink-muted);
+  --yue-c-code-text: var(--ink);
+  --yue-c-code-background: var(--surface);
+
+  /* Code blocks & API signatures */
+  --code-block-background: var(--surface-raised);
+  --code-block-caption-background: var(--surface);
+  --code-block-highlight: rgba(217, 78, 31, 0.1);
+  --code-block-linenos-divider: var(--border);
+  --sig-property: var(--ink);
+  --sig-name: var(--accent-signal);
+  --sig-typehint: var(--accent-confirm);
+  --sig-param: var(--ink-secondary);
+
+  /* Admonition states */
+  --note-3: var(--ink);
+  --tip-3: var(--accent-confirm);
+  --warning-3: var(--accent-signal);
+  --danger-3: var(--accent-alert);
+  --error-3: var(--accent-alert);
+}
+
+/* Base typography and reading measure */
+body {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+  background-color: var(--sy-c-background);
+  color: var(--sy-c-text);
+}
+
+.sy-main {
+  max-width: var(--max-width);
+}
+
+.yue {
+  font-size: var(--text-base);
+  line-height: var(--leading-base);
+}
+
+.yue p,
+.yue li {
+  max-width: var(--measure);
+}
+
+.yue h1 {
+  font-size: var(--text-xl);
+  line-height: var(--leading-tight);
+  letter-spacing: -0.015em;
+  border-bottom: var(--rule-strong) solid var(--border-strong);
+  padding-bottom: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.yue h2 {
+  font-size: var(--text-lg);
+  line-height: var(--leading-tight);
+  letter-spacing: -0.01em;
+  border-bottom: var(--rule-thin) solid var(--border);
+  padding-bottom: var(--space-1);
+  margin-top: var(--space-5);
+}
+
+.yue h3 {
+  font-size: var(--text-md);
+  line-height: var(--leading-tight);
+  margin-top: var(--space-4);
+}
+
+/* Navigation header & structural rules */
+.sy-head {
+  border-bottom: var(--rule-thin) solid var(--sy-c-border);
+  background-color: var(--sy-c-background-dropback);
+}
+
+.sy-lside,
+.sy-rside {
+  border-color: var(--sy-c-border);
+}
+
+a,
+button,
+input,
+.sy-head-nav a,
+.globaltoc a {
+  transition: color var(--transition-fast),
+              background-color var(--transition-fast),
+              border-color var(--transition-fast);
+}
+
+/* Crisp 2px mechanical geometry on controls, code, and tables */
+code,
+pre,
+.highlight,
+.highlight pre,
+.admonition,
+input,
+button,
+.copybtn {
+  border-radius: var(--radius-control);
+}
+
+html.light .yue code:not(pre code) {
+  background-color: var(--surface);
+  color: var(--ink);
+  border: var(--rule-thin) solid var(--border);
+  padding: 0.08rem 0.3rem;
+  font-size: var(--text-sm);
+}
+
+html.light .highlight pre {
+  background-color: var(--surface-raised);
+  border: var(--rule-thin) solid var(--border);
+  font-size: var(--text-sm);
+}
+
+/* Data tables: structural grid with strong header rule */
+html.light .yue table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: var(--text-sm);
+  background-color: var(--surface-raised);
+  border: var(--rule-thin) solid var(--border);
+}
+
+html.light .yue table thead th {
+  background-color: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  text-align: left;
+  border-bottom: var(--rule-strong) solid var(--border-strong);
+  border-right: var(--rule-thin) solid var(--border);
+  padding: var(--space-2) var(--space-3);
+}
+
+html.light .yue table td {
+  border-top: var(--rule-thin) solid var(--border);
+  border-right: var(--rule-thin) solid var(--border);
+  padding: var(--space-2) var(--space-3);
+  vertical-align: top;
+}
+
+/* Graphviz SVG diagram frames */
+.graphviz {
+  background-color: var(--surface-raised);
+  border: var(--rule-thin) solid var(--border);
+  border-radius: var(--radius-control);
+  padding: var(--space-3);
+  margin: var(--space-4) 0;
+  overflow-x: auto;
+}
+
+.graphviz svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+/* API object headers */
+html.light dl.py > dt {
+  background-color: var(--surface);
+  border-top: var(--rule-strong) solid var(--border-strong);
+  border-left: var(--rule-thin) solid var(--border);
+  border-right: var(--rule-thin) solid var(--border);
+  border-bottom: var(--rule-thin) solid var(--border);
+  border-radius: var(--radius-control);
+  padding: var(--space-2) var(--space-3);
+}
