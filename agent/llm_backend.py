@@ -15,14 +15,15 @@ Divergence from `paper.pdf` (tracked in `AGENTS.md`):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Callable, List, Optional, Protocol, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
-from agent.models import BugConfirmationResult, IRNode, ProofEdge, VerificationTask
+from agent.models import BugConfirmationResult, IRNode, ProofEdge, ProverResponse, VerificationTask
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +50,15 @@ class TokenUsage:
         )
 
 
-def extract_code_block(text: str, lang: str = "lean") -> str:
+def extract_code_block(text: str, lang: str = "lean", *, strict_lang: bool = False) -> str:
     """Extract the final fenced code block (preferring `lang`), falling back to raw text.
 
     Using the last matching block ensures multi-step agent turns (which may draft
     broken code, run `check_lean_candidate`, and then emit a fixed block) return
-    the final verified code instead of an earlier draft. Returns `""` when `text`
-    (or the extracted fenced block) is empty/whitespace so callers can detect
-    empty responses explicitly.
+    the final verified code instead of an earlier draft. When `strict_lang=True`
+    and `lang` is set, only fences matching `lang` are accepted (preventing
+    non-Lean snippets such as `#print axioms`, Verilog, or prose from overwriting
+    `.lean` files). Returns `""` when nothing matches.
     """
     if not text or not text.strip():
         return ""
@@ -66,6 +68,14 @@ def extract_code_block(text: str, lang: str = "lean") -> str:
         if matches:
             body = matches[-1].strip()
             return body + "\n" if body else ""
+        if strict_lang:
+            unclosed_lang = re.findall(
+                rf"^```{lang_pat}[ \t]*\r?\n(.*)$", text, re.MULTILINE | re.DOTALL | re.IGNORECASE
+            )
+            if unclosed_lang:
+                body = unclosed_lang[-1].strip()
+                return body + "\n" if body else ""
+            return ""
     matches = re.findall(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)```", text, re.DOTALL)
     if matches:
         body = matches[-1].strip()
@@ -79,6 +89,183 @@ def extract_code_block(text: str, lang: str = "lean") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Structured JSON schemas & response parsers (shared across SDK & CLI)
+# ---------------------------------------------------------------------------
+
+LEAN_MODULE_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "lean_code": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+    "required": ["lean_code", "summary"],
+}
+
+RTL_PATCH_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "rtl_code": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+    "required": ["rtl_code", "summary"],
+}
+
+
+def build_prover_json_schema(operand_names: Sequence[str]) -> Dict[str, Any]:
+    """JSON schema enforcing structured prover output (`proof` | `counterexample` | `error`)."""
+    cex_props = {name: {"type": "integer"} for name in operand_names}
+    cex_obj: Dict[str, Any] = {
+        "type": "object",
+        "properties": cex_props,
+        "required": list(operand_names),
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "status": {"type": "string", "enum": ["proof", "counterexample", "error"]},
+            "lean_code": {"type": "string"},
+            "counterexample": {"anyOf": [{"type": "null"}, cex_obj]},
+            "summary": {"type": "string"},
+        },
+        "required": ["status", "lean_code", "counterexample", "summary"],
+    }
+
+
+_BARE_LEAN_START_RE = re.compile(
+    r"^\s*(?:/-|--|import\s+|namespace\s+|section\s+|set_option\s+|open\s+|def\s+|theorem\s+|lemma\s+|private\s+|@\[)",
+)
+
+
+def _looks_like_bare_lean(text: str) -> bool:
+    return bool(_BARE_LEAN_START_RE.match(text))
+
+
+def _try_parse_json_object(raw: str) -> Optional[Dict[str, Any]]:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    for candidate in (stripped, extract_code_block(stripped, "json", strict_lang=True).strip()):
+        if not candidate or not candidate.startswith("{"):
+            continue
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _unwrap_lean_field(code: str) -> str:
+    stripped = code.strip()
+    if not stripped:
+        return ""
+    if "```" in stripped:
+        fenced = extract_code_block(stripped, "lean", strict_lang=True)
+        if fenced:
+            return fenced
+    return stripped + "\n"
+
+
+def parse_prover_response(
+    raw: str,
+    operand_names: Sequence[str],
+    *,
+    conversation_id: Optional[str] = None,
+) -> ProverResponse:
+    """Parse structured JSON or strict ```lean``` prover output into `ProverResponse`.
+
+    Rejects prose summaries, `#print axioms` snippets, and non-Lean code blocks
+    instead of letting them overwrite `.lean` proof files.
+    """
+    obj = _try_parse_json_object(raw)
+    if obj is not None and obj.get("status") in ("proof", "counterexample", "error"):
+        status = str(obj["status"])
+        summary = str(obj.get("summary") or "")
+        if status == "counterexample":
+            cex_raw = obj.get("counterexample")
+            if isinstance(cex_raw, dict):
+                cex: Dict[str, int] = {}
+                valid = True
+                for name in operand_names:
+                    val = cex_raw.get(name)
+                    if isinstance(val, bool) or not isinstance(val, int):
+                        valid = False
+                        break
+                    cex[name] = val
+                if valid and (not operand_names or len(cex) == len(operand_names)):
+                    return ProverResponse(
+                        status="counterexample",
+                        counterexample=cex,
+                        summary=summary,
+                        conversation_id=conversation_id,
+                    )
+            return ProverResponse(
+                status="error",
+                summary=f"Prover reported counterexample without valid integer operands {list(operand_names)}: {summary}",
+                conversation_id=conversation_id,
+            )
+        if status == "proof":
+            lean_code = _unwrap_lean_field(str(obj.get("lean_code") or ""))
+            if lean_code:
+                return ProverResponse(
+                    status="proof",
+                    lean_code=lean_code,
+                    summary=summary,
+                    conversation_id=conversation_id,
+                )
+            return ProverResponse(
+                status="error",
+                summary=f"Prover reported status=proof with empty lean_code: {summary}",
+                conversation_id=conversation_id,
+            )
+        return ProverResponse(
+            status="error",
+            summary=summary or "Prover reported status=error",
+            conversation_id=conversation_id,
+        )
+
+    strict_lean = extract_code_block(raw, "lean", strict_lang=True)
+    if strict_lean:
+        return ProverResponse(status="proof", lean_code=strict_lean, conversation_id=conversation_id)
+
+    if _looks_like_bare_lean(raw):
+        return ProverResponse(status="proof", lean_code=raw.strip() + "\n", conversation_id=conversation_id)
+
+    return ProverResponse(
+        status="error",
+        summary=f"Prover response did not contain valid JSON or a ```lean``` block: {raw.strip()[:240]}",
+        conversation_id=conversation_id,
+    )
+
+
+def parse_lean_module_response(raw: str) -> str:
+    """Parse structured JSON or strict ```lean``` IR module output (never raw prose)."""
+    obj = _try_parse_json_object(raw)
+    if obj is not None and isinstance(obj.get("lean_code"), str):
+        return _unwrap_lean_field(obj["lean_code"])
+    strict_lean = extract_code_block(raw, "lean", strict_lang=True)
+    if strict_lean:
+        return strict_lean
+    if _looks_like_bare_lean(raw):
+        return raw.strip() + "\n"
+    return ""
+
+
+def parse_rtl_patch_response(raw: str) -> str:
+    """Parse structured JSON or fenced RTL patch output."""
+    obj = _try_parse_json_object(raw)
+    if obj is not None and isinstance(obj.get("rtl_code"), str):
+        code = obj["rtl_code"].strip()
+        return code + "\n" if code else ""
+    return extract_code_block(raw, "")
+
+
+# ---------------------------------------------------------------------------
 # Shared prompt builders & IR helpers (single source of truth for SDK & CLI)
 # ---------------------------------------------------------------------------
 
@@ -89,13 +276,21 @@ def build_propose_ir_prompt(
     ref_node: IRNode,
     *,
     mention_check_tool: bool = False,
+    forbid_canonical_writes: bool = False,
 ) -> str:
     tool_hint = "Validate the Lean module with `check_lean_candidate` before answering.\n" if mention_check_tool else ""
+    write_hint = (
+        "Do NOT create or modify files under `lean/TheoremV/Proofs/`. "
+        "If testing with Lean, use a scratch file in `/tmp` via `lake env lean` and return the complete module in your response.\n"
+        if forbid_canonical_writes
+        else ""
+    )
     return (
         f"Propose a single executable Lean 4 Speculated IR bridging DUV ({duv_node.qualified_fn}) "
         f"and REF ({ref_node.qualified_fn}) for module `{task.top}`.\n"
         f"Return a Lean 4 module in namespace `{task.proof_namespace}.IR1` defining `eval`.\n"
         f"{tool_hint}"
+        f"{write_hint}"
         f"DUV wrapper:\n```lean\n{duv_node.lean_code}\n```\n"
         f"REF:\n```lean\n{ref_node.lean_code}\n```\n"
     )
@@ -113,16 +308,23 @@ def build_revise_ir_prompt(
     feedback: str,
     *,
     mention_check_tool: bool = False,
+    forbid_canonical_writes: bool = False,
 ) -> str:
     tool_hint = (
         "Validate the revised Lean module with `check_lean_candidate` before answering.\n"
         if mention_check_tool
         else ""
     )
+    write_hint = (
+        "Do NOT modify files under `lean/TheoremV/Proofs/`; return the complete revised module in your response.\n"
+        if forbid_canonical_writes
+        else ""
+    )
     return (
         f"Revise Speculated IR `{target.node_id}` (`{target.lean_module}`) to fix this mismatch:\n"
         f"{feedback}\n\n"
         f"{tool_hint}"
+        f"{write_hint}"
         f"Current IR:\n```lean\n{target.lean_code}\n```\n"
     )
 
@@ -135,12 +337,19 @@ def build_subdivide_edge_prompt(
     timeout_report: str,
     *,
     mention_check_tool: bool = False,
+    forbid_canonical_writes: bool = False,
 ) -> str:
     tool_hint = ", validated with `check_lean_candidate`" if mention_check_tool else ""
+    write_hint = (
+        "Do NOT create or modify files under `lean/TheoremV/Proofs/`; return the complete module in your response.\n"
+        if forbid_canonical_writes
+        else ""
+    )
     return (
         f"Proof edge `{lhs.node_id} ≡ {rhs.node_id}` timed out ({timeout_report}).\n"
         f"Propose a finer-grained intermediate Lean 4 Speculated IR in namespace "
         f"`{task.proof_namespace}.{new_id}` defining `eval`{tool_hint}.\n"
+        f"{write_hint}"
     )
 
 
@@ -150,10 +359,43 @@ def build_prove_edge_prompt(
     edge: ProofEdge,
     *,
     mention_check_tool: bool = False,
+    operand_names: Sequence[str] = (),
+    feedback: Optional[str] = None,
+    structured_json: bool = False,
+    forbid_canonical_writes: bool = False,
 ) -> str:
     tool_hint = (
         "Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
         if mention_check_tool
+        else ""
+    )
+    write_hint = (
+        "Do NOT create or modify any files under `lean/TheoremV/Proofs/`. "
+        "If you test with Lean, write to a temporary file under `/tmp` and run `lake env lean`.\n"
+        if forbid_canonical_writes
+        else ""
+    )
+    ops_str = ", ".join(operand_names)
+    if structured_json:
+        output_hint = (
+            "Return ONLY a JSON object with keys `status`, `lean_code`, `counterexample`, and `summary`:\n"
+            "- If proved: `status=\"proof\"`, `lean_code=<complete Lean 4 file>`, `counterexample=null`.\n"
+            f"- If the equivalence is FALSE (e.g. an RTL bug or IR mismatch): `status=\"counterexample\"`, "
+            f"`lean_code=\"\"`, `counterexample={{ {ops_str} }}` with concrete integer input values demonstrating "
+            f"`{lhs.qualified_fn} inp ≠ {rhs.qualified_fn} inp`.\n"
+        )
+    else:
+        output_hint = (
+            f"If the equivalence is FALSE (e.g. an RTL bug), instead of a proof return a ```json``` block: "
+            f"`{{\"status\": \"counterexample\", \"lean_code\": \"\", \"counterexample\": {{ {ops_str} }}, \"summary\": \"...\"}}` "
+            f"with concrete integer values for ({ops_str}).\n"
+            if operand_names
+            else ""
+        )
+    feedback_block = (
+        f"\nYour previous proof attempt failed Lean verification with:\n```\n{feedback[:3000]}\n```\n"
+        f"Fix the error and return a complete corrected proof (or a verified counterexample).\n"
+        if feedback
         else ""
     )
     return (
@@ -162,6 +404,9 @@ def build_prove_edge_prompt(
         f"inside `namespace {edge.lean_module}` ... `end {edge.lean_module}`, with zero sorry/admit/custom axioms, "
         f"and end the file (after `end {edge.lean_module}`) with `#print axioms {edge.lean_module}.{edge.theorem_name}`.\n"
         f"{tool_hint}"
+        f"{write_hint}"
+        f"{output_hint}"
+        f"{feedback_block}"
         f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
         f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
     )
@@ -273,8 +518,11 @@ class AgentSession(Protocol):
         lhs: IRNode,
         rhs: IRNode,
         edge: ProofEdge,
-    ) -> Tuple[str, TokenUsage]:
-        """Synthesize a complete Lean 4 proof module for `lhs ≡ rhs` in an isolated prover."""
+        *,
+        feedback: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Tuple[ProverResponse, TokenUsage]:
+        """Synthesize a complete Lean 4 proof (or counterexample) for `lhs ≡ rhs` in an isolated prover."""
         ...
 
     async def diagnose_and_patch(
@@ -328,10 +576,10 @@ class _FallbackSession:
                 self._fallback_session = await self._fallback_cm.__aenter__()
             return self._fallback_session
 
-    async def _call(self, method: str, *args):
+    async def _call(self, method: str, *args, **kwargs):
         if not self.using_fallback and self._primary is not None:
             try:
-                return await getattr(self._primary, method)(*args)
+                return await getattr(self._primary, method)(*args, **kwargs)
             except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -339,7 +587,7 @@ class _FallbackSession:
                 self.fallback_reason = f"{type(exc).__name__}: {exc}"
                 logger.warning("Primary backend failed in %s (%s); falling back to CLI backend.", method, exc)
         fb = await self._get_fallback()
-        return await getattr(fb, method)(*args)
+        return await getattr(fb, method)(*args, **kwargs)
 
     async def close_fallback(self) -> None:
         if self._fallback_cm is not None:
@@ -363,9 +611,26 @@ class _FallbackSession:
         return await self._call("subdivide_edge", task, chain, timed_out_edge, timeout_report)
 
     async def prove_edge(
-        self, task: VerificationTask, lhs: IRNode, rhs: IRNode, edge: ProofEdge
-    ) -> Tuple[str, TokenUsage]:
-        return await self._call("prove_edge", task, lhs, rhs, edge)
+        self,
+        task: VerificationTask,
+        lhs: IRNode,
+        rhs: IRNode,
+        edge: ProofEdge,
+        *,
+        feedback: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Tuple[ProverResponse, TokenUsage]:
+        if feedback is None and conversation_id is None:
+            return await self._call("prove_edge", task, lhs, rhs, edge)
+        return await self._call(
+            "prove_edge",
+            task,
+            lhs,
+            rhs,
+            edge,
+            feedback=feedback,
+            conversation_id=conversation_id,
+        )
 
     async def diagnose_and_patch(
         self, task: VerificationTask, bug: BugConfirmationResult, rtl_source: str
@@ -462,8 +727,14 @@ class _ScriptedSession:
         lhs: IRNode,
         rhs: IRNode,
         edge: ProofEdge,
-    ) -> Tuple[str, TokenUsage]:
-        return self._b._prove_fn(task, lhs, rhs, edge), TokenUsage()
+        *,
+        feedback: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Tuple[ProverResponse, TokenUsage]:
+        res = self._b._prove_fn(task, lhs, rhs, edge)
+        if isinstance(res, ProverResponse):
+            return res, TokenUsage()
+        return ProverResponse(status="proof", lean_code=str(res)), TokenUsage()
 
     async def diagnose_and_patch(
         self,
@@ -488,7 +759,7 @@ class ScriptedBackend:
         self,
         *,
         propose_fn: Callable[[VerificationTask, IRNode, IRNode], List[IRNode]],
-        prove_fn: Callable[[VerificationTask, IRNode, IRNode, ProofEdge], str],
+        prove_fn: Callable[[VerificationTask, IRNode, IRNode, ProofEdge], Union[str, ProverResponse]],
         revise_fn: Optional[Callable[[VerificationTask, List[IRNode], ProofEdge, str], List[IRNode]]] = None,
         subdivide_fn: Optional[Callable[[VerificationTask, List[IRNode], ProofEdge, str], List[IRNode]]] = None,
         patch_fn: Optional[

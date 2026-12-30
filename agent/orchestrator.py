@@ -203,6 +203,23 @@ def _record_usage(metrics: RunMetrics, usage: TokenUsage) -> None:
     metrics.llm_cached_tokens += usage.cached_tokens
 
 
+def _summarize_edges(edges: Sequence[ProofEdge]) -> List[dict]:
+    """Build structured per-edge summaries for both passing and failing verification reports."""
+    return [
+        {
+            "edge": e.edge_key,
+            "module": e.lean_module,
+            "theorem": e.theorem_name,
+            "status": e.status,
+            "build_s": e.build_s,
+            "reused": e.reused,
+            "attempts": e.attempts,
+            "error_message": (e.error_message[:1000] if e.error_message else ""),
+        }
+        for e in edges
+    ]
+
+
 class TheoremVOrchestrator:
     """Orchestrates Stage 1 (compile + soundness), Stage 2 (Speculated IR loop), and Stage 3 (repair)."""
 
@@ -214,6 +231,7 @@ class TheoremVOrchestrator:
         max_workers: int = 4,
         max_ir_iters: int = 6,
         max_repair_iters: int = 3,
+        max_edge_retries: int = 2,
         filter_samples: int = 256,
         edge_timeout_s: float = 120.0,
     ) -> None:
@@ -222,6 +240,7 @@ class TheoremVOrchestrator:
         self.max_workers = max_workers
         self.max_ir_iters = max_ir_iters
         self.max_repair_iters = max_repair_iters
+        self.max_edge_retries = max_edge_retries
         self.filter_samples = filter_samples
         self.edge_timeout_s = edge_timeout_s
 
@@ -430,6 +449,7 @@ class TheoremVOrchestrator:
             logger.info("[%s] Stage 1b passed (%d cycles, 0 mismatches)", task.task_id, metrics.translator_validation_cycles)
 
             chain: List[IRNode] = [duv_node, ref_node]
+            last_edges: List[ProofEdge] = []
             async with self.backend.open_session(task, self.lean_dir) as session:
                 # Stage 2: Propose initial Speculated IR chain
                 logger.info("[%s] Stage 2: proposing initial Speculated IR chain", task.task_id)
@@ -453,6 +473,7 @@ class TheoremVOrchestrator:
                     metrics.ir_iterations = ir_iter
                     chain[0] = duv_node
                     edges = self._build_edges(task, chain)
+                    last_edges = edges
                     nodes_by_id = {n.node_id: n for n in chain}
                     logger.info(
                         "[%s] IR iteration %d/%d: chain=%s",
@@ -521,7 +542,7 @@ class TheoremVOrchestrator:
                                     passed=False,
                                     end_to_end_theorem=None,
                                     ir_chain=[n.node_id for n in chain],
-                                    edge_summaries=[],
+                                    edge_summaries=_summarize_edges(edges),
                                     repair_events=repair_events,
                                     audit_report=None,
                                     metrics=metrics,
@@ -548,6 +569,7 @@ class TheoremVOrchestrator:
                         proof_cache=proof_cache,
                         max_workers=self.max_workers,
                         timeout_s=self.edge_timeout_s,
+                        max_edge_retries=self.max_edge_retries,
                     )
                     _record_usage(metrics, usage)
                     for e, res in zip(edges, edge_results):
@@ -559,6 +581,7 @@ class TheoremVOrchestrator:
                         e.error_message = res.error_message
                         e.counterexample = res.counterexample
                         e.reused = res.reused
+                        e.attempts = res.attempts
                         metrics.lean_build_s = round(metrics.lean_build_s + res.build_s, 3)
                         if res.reused:
                             metrics.reused_edge_proofs += 1
@@ -581,17 +604,7 @@ class TheoremVOrchestrator:
                         metrics.proof_status = "PROVED" if audit["passed"] else "AUDIT_FAILED"
                         metrics.active_wall_clock_s = round(time.perf_counter() - t_start, 3)
 
-                        edge_summaries = [
-                            {
-                                "edge": e.edge_key,
-                                "module": e.lean_module,
-                                "theorem": e.theorem_name,
-                                "status": e.status,
-                                "build_s": e.build_s,
-                                "reused": e.reused,
-                            }
-                            for e in edges
-                        ]
+                        edge_summaries = _summarize_edges(edges)
                         return VerificationReport(
                             task_id=task.task_id,
                             top=task.top,
@@ -647,7 +660,7 @@ class TheoremVOrchestrator:
                                     passed=False,
                                     end_to_end_theorem=None,
                                     ir_chain=[n.node_id for n in chain],
-                                    edge_summaries=[],
+                                    edge_summaries=_summarize_edges(edges),
                                     repair_events=repair_events,
                                     audit_report=None,
                                     metrics=metrics,
@@ -672,7 +685,7 @@ class TheoremVOrchestrator:
                         passed=False,
                         end_to_end_theorem=None,
                         ir_chain=[n.node_id for n in chain],
-                        edge_summaries=[],
+                        edge_summaries=_summarize_edges(edges),
                         repair_events=repair_events,
                         audit_report=None,
                         metrics=metrics,
@@ -687,7 +700,7 @@ class TheoremVOrchestrator:
                     passed=False,
                     end_to_end_theorem=None,
                     ir_chain=[n.node_id for n in chain],
-                    edge_summaries=[],
+                    edge_summaries=_summarize_edges(last_edges),
                     repair_events=repair_events,
                     audit_report=None,
                     metrics=metrics,
@@ -703,7 +716,7 @@ class TheoremVOrchestrator:
                 passed=False,
                 end_to_end_theorem=None,
                 ir_chain=[n.node_id for n in chain] if "chain" in locals() else ["DUV", "REF"],
-                edge_summaries=[],
+                edge_summaries=_summarize_edges(last_edges) if "last_edges" in locals() else [],
                 repair_events=repair_events,
                 audit_report=None,
                 metrics=metrics,

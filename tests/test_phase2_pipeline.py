@@ -232,7 +232,8 @@ def test_agy_backend_persistent_planner_and_isolated_prover_sessions():
     assert u1.input_tokens == 100 and u1.output_tokens == 40 and u1.thought_tokens == 25 and u1.cached_tokens == 10
     assert u1.total == 165
     assert u2.total == 165 and u3.total == 165
-    assert code == "theorem t : True := trivial\n"
+    assert code.status == "proof"
+    assert code.lean_code == "theorem t : True := trivial\n"
 
 
 def test_agy_check_lean_candidate_tool_rejects_sorry_and_accepts_valid_lean():
@@ -756,7 +757,9 @@ def test_agy_cli_backend_persistent_planner_and_isolated_prover():
     assert "--conversation" not in seen_cmds[2]
     assert seen_cmds[2][-1].startswith("--print=")
     assert u1.total == 18 and u2.total == 18 and u3.total == 18
-    assert code == "theorem ok : True := trivial\n"
+    assert code.status == "proof"
+    assert code.lean_code == "theorem ok : True := trivial\n"
+    assert code.conversation_id == "prover-conv"
 
 
 def test_fallback_backend_switches_from_sdk_to_cli_on_open_and_call_errors():
@@ -924,3 +927,222 @@ endmodule
             vhdl_top="shift_add_mul_vhdl",
         )
         assert res.status == "PASS", res.detail
+
+
+def test_strict_extract_and_parse_prover_response_rejects_axioms_verilog_and_prose():
+    import json
+    from agent.llm_backend import extract_code_block, parse_lean_module_response, parse_prover_response
+
+    # 1. #print axioms output in generic fence must NEVER be accepted as Lean code
+    axioms_reply = (
+        "Verified cleanly.\n```\n'TheoremV.Proofs.Foo.Edge_DUV_to_IR1.duv_eq_ir1' "
+        "depends on axioms: [propext, Classical.choice, Quot.sound]\n```"
+    )
+    assert extract_code_block(axioms_reply, "lean", strict_lang=True) == ""
+    resp_ax = parse_prover_response(axioms_reply, ["a", "b"])
+    assert resp_ax.status == "error"
+
+    # 2. Verilog snippet in generic/verilog fence must NEVER be accepted as Lean code
+    verilog_reply = (
+        "Found an RTL bug:\n```verilog\nif (cnt == 4'd1 && a_latched == 8'hAD && b_latched == 8'hDE) begin\n"
+        "  acc <= acc ^ 16'h0001;\nend\n```"
+    )
+    assert extract_code_block(verilog_reply, "lean", strict_lang=True) == ""
+    resp_v = parse_prover_response(verilog_reply, ["a", "b"])
+    assert resp_v.status == "error"
+
+    # 3. Raw markdown summary prose must NEVER be accepted as Lean code
+    prose_reply = "Created and verified Edge_IR_sub_3_to_IR1.lean.\n- Zero `sorry`, `admit`, or custom axioms."
+    assert parse_prover_response(prose_reply, ["a", "b"]).status == "error"
+    assert parse_lean_module_response(prose_reply) == ""
+
+    # 4. Structured JSON proof & counterexample are parsed cleanly
+    proof_json = json.dumps({
+        "status": "proof",
+        "lean_code": "theorem t : True := trivial",
+        "counterexample": None,
+        "summary": "proved",
+    })
+    resp_ok = parse_prover_response(proof_json, ["a", "b"], conversation_id="conv-1")
+    assert resp_ok.status == "proof"
+    assert resp_ok.lean_code == "theorem t : True := trivial\n"
+    assert resp_ok.conversation_id == "conv-1"
+
+    cex_json = json.dumps({
+        "status": "counterexample",
+        "lean_code": "",
+        "counterexample": {"a": 0xAD, "b": 0xDE},
+        "summary": "XOR bug at (0xAD, 0xDE)",
+    })
+    resp_cex = parse_prover_response(cex_json, ["a", "b"])
+    assert resp_cex.status == "counterexample"
+    assert resp_cex.counterexample == {"a": 0xAD, "b": 0xDE}
+
+
+def test_agy_cli_backend_passes_json_schema_retries_with_conv_and_records_traces():
+    import asyncio
+    import json
+    import tempfile
+    from agent.agy_cli_backend import AGYCLIConfig, AntigravityCLIBackend
+    from agent.run_artifacts import RunArtifactStore
+
+    seen_cmds: list[list[str]] = []
+
+    async def fake_runner(cmd: list[str], cwd: Path, timeout_s: float):
+        seen_cmds.append(cmd)
+        if "gemini-4-neon-high" in cmd:
+            body = json.dumps({"lean_code": "namespace IR1\ndef eval := 0\nend IR1", "summary": "proposed"})
+            cid = "planner-cid-1"
+        elif "--conversation" in cmd:
+            body = json.dumps({
+                "status": "proof",
+                "lean_code": "theorem duv_eq_ir1 : True := trivial",
+                "counterexample": None,
+                "summary": "fixed on retry",
+            })
+            cid = "prover-cid-1"
+        else:
+            body = json.dumps({
+                "status": "counterexample",
+                "lean_code": "",
+                "counterexample": {"a": 173, "b": 222},
+                "summary": "found bug",
+            })
+            cid = "prover-cid-1"
+        return 0, json.dumps({"conversation_id": cid, "response": body, "usage": {"input_tokens": 5}}), ""
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+
+    with tempfile.TemporaryDirectory() as td:
+        store = RunArtifactStore(Path(td) / "runs", repo_root=REPO_ROOT, run_id="test_run")
+        backend = AntigravityCLIBackend(AGYCLIConfig(), runner=fake_runner, artifact_store=store)
+
+        async def _run():
+            async with backend.open_session(task, REPO_ROOT / "lean") as session:
+                irs, _ = await session.propose_ir_chain(task, duv, ref)
+                r1, _ = await session.prove_edge(task, duv, irs[0], edge)
+                r2, _ = await session.prove_edge(
+                    task, duv, irs[0], edge, feedback="unsolved goals", conversation_id=r1.conversation_id
+                )
+                return r1, r2
+
+        r1, r2 = asyncio.run(_run())
+        assert r1.status == "counterexample" and r1.counterexample == {"a": 173, "b": 222}
+        assert r2.status == "proof" and "theorem duv_eq_ir1" in r2.lean_code
+        assert all("--json-schema" in c for c in seen_cmds)
+        assert "--conversation" in seen_cmds[2] and "prover-cid-1" in seen_cmds[2]
+        assert "Do NOT create or modify" in seen_cmds[1][-1]
+        lines = store.traces_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 3
+        first_trace = json.loads(lines[0])
+        assert first_trace["task_id"] == task.task_id and first_trace["conversation_id"] == "planner-cid-1"
+
+
+def test_subagent_prover_retries_tactic_error_routes_cex_and_cleans_up():
+    import asyncio
+    import subprocess
+    import tempfile
+    from unittest.mock import patch
+    from agent.llm_backend import TokenUsage
+    from agent.models import ProverResponse
+    from agent.subagent_prover import prove_edges_parallel
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval")
+    edge = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_DUV_to_IR1")
+
+    class RetrySession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[Optional[str], Optional[str]]] = []
+
+        async def prove_edge(self, task, lhs, rhs, edge, *, feedback=None, conversation_id=None):
+            self.calls.append((feedback, conversation_id))
+            if len(self.calls) == 1:
+                return ProverResponse(status="proof", lean_code="theorem bad : True := trivial\n", conversation_id="p-conv"), TokenUsage(input_tokens=10)
+            return ProverResponse(status="proof", lean_code="theorem ok : True := trivial\n", conversation_id="p-conv"), TokenUsage(input_tokens=20)
+
+    class CexSession:
+        async def prove_edge(self, task, lhs, rhs, edge, *, feedback=None, conversation_id=None):
+            return ProverResponse(status="counterexample", counterexample={"a": 0xAD, "b": 0xDE}, summary="bug"), TokenUsage(input_tokens=7)
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as td:
+            ld = Path(td) / "lean"
+            ld.mkdir()
+            build_calls = {"n": 0}
+
+            def fake_subproc(cmd, cwd, timeout_s):
+                if cmd[1] == "build":
+                    build_calls["n"] += 1
+                    if build_calls["n"] == 1:
+                        return subprocess.CompletedProcess(cmd, 1, "", "error: unsolved goals")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    f"'{edge.lean_module}.{edge.theorem_name}' depends on axioms: [propext]\n",
+                    "",
+                )
+
+            rs = RetrySession()
+            with patch("agent.subagent_prover._run_subprocess", side_effect=fake_subproc):
+                results, usage = await prove_edges_parallel(
+                    task, {"DUV": duv, "IR1": ir1}, [edge], rs, ld, {}, timeout_s=5.0, max_edge_retries=2
+                )
+            assert results[0].status == "proved"
+            assert results[0].attempts == 2
+            assert usage.input_tokens == 30
+            assert rs.calls[0] == (None, None)
+            assert rs.calls[1][0] and "unsolved goals" in rs.calls[1][0]
+            assert rs.calls[1][1] == "p-conv"
+
+            # Structured counterexample bypasses Lean build and does not leave a file behind
+            edge2 = ProofEdge("DUV", "IR1", "duv_eq_ir1", f"{task.proof_namespace}.Edge_Cex")
+            cex_res, _ = await prove_edges_parallel(
+                task, {"DUV": duv, "IR1": ir1}, [edge2], CexSession(), ld, {}, timeout_s=5.0, max_edge_retries=2
+            )
+            assert cex_res[0].status == "counterexample"
+            assert cex_res[0].counterexample == {"a": 0xAD, "b": 0xDE}
+            assert not ld.joinpath(*edge2.lean_module.split(".")).with_suffix(".lean").exists()
+
+    asyncio.run(_run())
+
+
+def test_verify_phase2_auth_error_does_not_touch_log_file():
+    import os
+    import sys
+    import tempfile
+    from unittest.mock import patch
+    import pytest
+    from scripts import verify_phase2
+
+    with tempfile.TemporaryDirectory() as td:
+        log_path = Path(td) / "should_not_exist.log"
+        with patch.dict(os.environ, {"GOOGLE_GENAI_USE_VERTEXAI": "false"}, clear=False):
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ.pop("GOOGLE_GENAI_USE_ENTERPRISE", None)
+            with patch.object(
+                sys,
+                "argv",
+                ["verify_phase2.py", "--backend", "agy-sdk", "--log-file", str(log_path)],
+            ):
+                with pytest.raises(SystemExit) as exc_info:
+                    verify_phase2.main()
+                assert exc_info.value.code == 2
+        assert not log_path.exists()
+
+
+def test_orchestrator_summarize_edges_reports_failed_edges():
+    from agent.orchestrator import _summarize_edges
+
+    e_ok = ProofEdge("IR1", "REF", "ir1_eq_ref", "Mod.Edge_IR1_to_REF", status="proved", build_s=0.4, reused=True, attempts=0)
+    e_err = ProofEdge("DUV", "IR1", "duv_eq_ir1", "Mod.Edge_DUV_to_IR1", status="error", build_s=1.2, error_message="unsolved goals", attempts=3)
+    summaries = _summarize_edges([e_err, e_ok])
+    assert len(summaries) == 2
+    assert summaries[0]["edge"] == "DUV_eq_IR1" and summaries[0]["status"] == "error" and summaries[0]["attempts"] == 3
+    assert "unsolved goals" in summaries[0]["error_message"]
+    assert summaries[1]["edge"] == "IR1_eq_REF" and summaries[1]["status"] == "proved" and summaries[1]["reused"] is True

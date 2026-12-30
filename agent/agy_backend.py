@@ -31,6 +31,7 @@ import time
 logger = logging.getLogger("theoremv.agy_sdk")
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, List, Optional, Tuple
 
@@ -51,13 +52,16 @@ from agent.llm_backend import (
     build_prove_edge_prompt,
     build_revise_ir_prompt,
     build_subdivide_edge_prompt,
-    extract_code_block,
     find_revisable_ir,
     insert_subdivided_ir,
     make_proposed_ir1,
+    parse_lean_module_response,
+    parse_prover_response,
+    parse_rtl_patch_response,
     replace_ir_in_chain,
 )
-from agent.models import BugConfirmationResult, IRNode, ProofEdge, VerificationTask
+from agent.models import AgentCallTrace, BugConfirmationResult, IRNode, ProofEdge, ProverResponse, VerificationTask
+from agent.run_artifacts import RunArtifactStore
 from verification.proof_audit import (
     count_theorems,
     lean_env,
@@ -249,12 +253,50 @@ class _AGYSession:
         planner_agent: Any,
         agent_factory: Callable[[LocalAgentConfig], Any],
         check_tool: Callable[[str], str],
+        task_id: str = "",
+        artifact_store: Optional[RunArtifactStore] = None,
     ) -> None:
         self._config = config
         self._lean_dir = lean_dir
         self._planner = planner_agent
         self._agent_factory = agent_factory
         self._check_tool = check_tool
+        self._task_id = task_id
+        self._artifact_store = artifact_store
+
+    def _record_trace(
+        self,
+        *,
+        role: str,
+        action: str,
+        model: str,
+        elapsed_s: float,
+        status: str,
+        usage: TokenUsage,
+        raw_response: str = "",
+        error: Optional[str] = None,
+    ) -> None:
+        if self._artifact_store is None:
+            return
+        self._artifact_store.record_trace(
+            AgentCallTrace(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                task_id=self._task_id,
+                role=role,
+                action=action,
+                model=model,
+                conversation_id=None,
+                attempt=1,
+                elapsed_s=round(elapsed_s, 3),
+                status=status,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                thought_tokens=usage.thought_tokens,
+                cached_tokens=usage.cached_tokens,
+                raw_response=raw_response,
+                error=error,
+            )
+        )
 
     async def _chat(
         self,
@@ -323,8 +365,22 @@ class _AGYSession:
         ref_node: IRNode,
     ) -> Tuple[List[IRNode], TokenUsage]:
         prompt = build_propose_ir_prompt(task, duv_node, ref_node, mention_check_tool=True)
-        raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
-        code = extract_code_block(raw, "lean")
+        t0 = time.perf_counter()
+        raw, usage = await self._chat(
+            self._planner, prompt, timeout_s=self._config.edge_timeout_s, label=f"propose_ir({task.top})"
+        )
+        self._record_trace(
+            role="planner",
+            action=f"propose_ir({task.top})",
+            model=self._config.planner_model,
+            elapsed_s=time.perf_counter() - t0,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+        )
+        code = parse_lean_module_response(raw)
+        if not code:
+            raise RuntimeError("Antigravity SDK planner returned no valid Lean module for IR1.")
         return [make_proposed_ir1(task, code, "AGY SDK-proposed Speculated IR")], usage
 
     async def revise_ir(
@@ -338,8 +394,23 @@ class _AGYSession:
         if target is None:
             return chain, TokenUsage()
         prompt = build_revise_ir_prompt(target, feedback, mention_check_tool=True)
-        raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
-        return replace_ir_in_chain(chain, target, extract_code_block(raw, "lean")), usage
+        t0 = time.perf_counter()
+        raw, usage = await self._chat(
+            self._planner, prompt, timeout_s=self._config.edge_timeout_s, label=f"revise_ir({target.node_id})"
+        )
+        self._record_trace(
+            role="planner",
+            action=f"revise_ir({target.node_id})",
+            model=self._config.planner_model,
+            elapsed_s=time.perf_counter() - t0,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+        )
+        code = parse_lean_module_response(raw)
+        if not code:
+            raise RuntimeError(f"Antigravity SDK planner returned no valid Lean module revising {target.node_id}.")
+        return replace_ir_in_chain(chain, target, code), usage
 
     async def subdivide_edge(
         self,
@@ -352,8 +423,26 @@ class _AGYSession:
         rhs = next(n for n in chain if n.node_id == timed_out_edge.rhs_id)
         new_id = f"IR_sub_{len(chain)}"
         prompt = build_subdivide_edge_prompt(task, lhs, rhs, new_id, timeout_report, mention_check_tool=True)
-        raw, usage = await self._chat(self._planner, prompt, timeout_s=self._config.edge_timeout_s)
-        return insert_subdivided_ir(task, chain, lhs, rhs, new_id, extract_code_block(raw, "lean")), usage
+        t0 = time.perf_counter()
+        raw, usage = await self._chat(
+            self._planner,
+            prompt,
+            timeout_s=self._config.edge_timeout_s,
+            label=f"subdivide({timed_out_edge.edge_key}->{new_id})",
+        )
+        self._record_trace(
+            role="planner",
+            action=f"subdivide({timed_out_edge.edge_key}->{new_id})",
+            model=self._config.planner_model,
+            elapsed_s=time.perf_counter() - t0,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+        )
+        code = parse_lean_module_response(raw)
+        if not code:
+            raise RuntimeError(f"Antigravity SDK planner returned no valid Lean module for {new_id}.")
+        return insert_subdivided_ir(task, chain, lhs, rhs, new_id, code), usage
 
     async def prove_edge(
         self,
@@ -361,8 +450,20 @@ class _AGYSession:
         lhs: IRNode,
         rhs: IRNode,
         edge: ProofEdge,
-    ) -> Tuple[str, TokenUsage]:
-        prompt = build_prove_edge_prompt(lhs, rhs, edge, mention_check_tool=True)
+        *,
+        feedback: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Tuple[ProverResponse, TokenUsage]:
+        operand_names = [p.name for p in task.protocol.operand_ports]
+        prompt = build_prove_edge_prompt(
+            lhs,
+            rhs,
+            edge,
+            mention_check_tool=True,
+            operand_names=operand_names,
+            feedback=feedback,
+        )
+        t0 = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="theoremv_agy_prover_") as save_dir:
             prover_cfg = build_local_agent_config(
                 agy_config=self._config,
@@ -374,8 +475,19 @@ class _AGYSession:
                 save_dir=save_dir,
             )
             async with self._agent_factory(prover_cfg) as prover:
-                raw, usage = await self._chat(prover, prompt, timeout_s=self._config.edge_timeout_s)
-        return extract_code_block(raw, "lean"), usage
+                raw, usage = await self._chat(
+                    prover, prompt, timeout_s=self._config.edge_timeout_s, label=f"prove({edge.edge_key})"
+                )
+        self._record_trace(
+            role="prover",
+            action=f"prove({edge.edge_key})",
+            model=self._config.prover_model,
+            elapsed_s=time.perf_counter() - t0,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+        )
+        return parse_prover_response(raw, operand_names), usage
 
     async def diagnose_and_patch(
         self,
@@ -384,13 +496,24 @@ class _AGYSession:
         rtl_source: str,
     ) -> Tuple[Optional[Tuple[Path, str, str]], TokenUsage]:
         prompt = build_diagnose_and_patch_prompt(task, bug, rtl_source)
+        t0 = time.perf_counter()
         raw, usage = await self._chat(
             self._planner,
             prompt,
             timeout_s=self._config.edge_timeout_s,
             allow_empty=True,
+            label=f"diagnose_and_patch({task.top})",
         )
-        patched = extract_code_block(raw, "")
+        self._record_trace(
+            role="planner",
+            action=f"diagnose_and_patch({task.top})",
+            model=self._config.planner_model,
+            elapsed_s=time.perf_counter() - t0,
+            status="ok",
+            usage=usage,
+            raw_response=raw,
+        )
+        patched = parse_rtl_patch_response(raw)
         if not patched.strip():
             return None, usage
         return (task.rtl_files[0], patched, f"AGY SDK ({self._config.planner_model}) repair for {bug.trigger_inputs}"), usage
@@ -404,9 +527,11 @@ class AntigravitySDKBackend:
         config: Optional[AGYConfig] = None,
         *,
         agent_factory: Callable[[LocalAgentConfig], Any] = Agent,
+        artifact_store: Optional[RunArtifactStore] = None,
     ) -> None:
         self.config = config or AGYConfig()
         self._agent_factory = agent_factory
+        self._artifact_store = artifact_store
 
     @asynccontextmanager
     async def open_session(
@@ -435,4 +560,6 @@ class AntigravitySDKBackend:
                     planner_agent=planner_agent,
                     agent_factory=self._agent_factory,
                     check_tool=check_tool,
+                    task_id=task.task_id,
+                    artifact_store=self._artifact_store,
                 )

@@ -91,6 +91,7 @@ class ProofEdge:
     error_message: str = ""
     counterexample: Optional[Dict[str, int]] = None
     reused: bool = False
+    attempts: int = 1
 
     @property
     def edge_key(self) -> str:
@@ -125,6 +126,40 @@ class EdgeProofResult:
     counterexample: Optional[Dict[str, int]] = None
     error_message: str = ""
     reused: bool = False
+    attempts: int = 1
+
+
+@dataclass(frozen=True)
+class ProverResponse:
+    """Typed structured outcome returned by an edge prover backend."""
+
+    status: Literal["proof", "counterexample", "error"]
+    lean_code: str = ""
+    counterexample: Optional[Dict[str, int]] = None
+    summary: str = ""
+    conversation_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AgentCallTrace:
+    """Structured telemetry record for one LLM / agent invocation."""
+
+    timestamp: str
+    task_id: str
+    role: str
+    action: str
+    model: str
+    conversation_id: Optional[str]
+    attempt: int
+    elapsed_s: float
+    status: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    cached_tokens: int = 0
+    raw_response: str = ""
+    extracted_code: str = ""
+    error: Optional[str] = None
 
 
 @dataclass
