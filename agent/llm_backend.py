@@ -22,7 +22,7 @@ import re
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from agent.models import BugConfirmationResult, IRNode, ProofEdge, ProverResponse, VerificationTask
 
@@ -104,28 +104,33 @@ def _strip_lean_comments(text: str) -> str:
     return "".join(out)
 
 
-def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
-    """Scan line-anchored markdown fenced code blocks as `(tag_lower, body, is_closed)`.
+def _scan_fenced_spans(text: str) -> List[Tuple[str, str, bool, int, int]]:
+    """Scan line-anchored markdown fenced code blocks as `(tag_lower, body, is_closed, start, end)`.
 
     Tracks nested fences (including untagged fences inside Lean `/- ... -/`
     docstrings and tagged fences of equal or greater length) so inner doc
     examples never truncate or mis-close the outer block.
     """
-    blocks: List[Tuple[str, str, bool]] = []
+    blocks: List[Tuple[str, str, bool, int, int]] = []
     in_fence = False
     fence_len = 0
     fence_tag = ""
+    fence_start = 0
     depth = 0
     lean_comment_depth = 0
     buf: List[str] = []
+    offset = 0
 
-    for line in text.splitlines():
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        line_end = offset + len(raw_line)
         if not in_fence:
             m = _FENCE_OPEN_RE.match(line)
             if m:
                 in_fence = True
                 fence_len = len(m.group(1))
                 fence_tag = m.group(2).lower()
+                fence_start = offset
                 depth = 1
                 lean_comment_depth = 0
                 buf = []
@@ -135,7 +140,7 @@ def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
             if m_close and len(m_close.group(1)) >= fence_len and not (is_lean_fence and lean_comment_depth > 0):
                 depth -= 1
                 if depth == 0:
-                    blocks.append((fence_tag, "\n".join(buf), True))
+                    blocks.append((fence_tag, "\n".join(buf), True, fence_start, line_end))
                     in_fence = False
                     lean_comment_depth = 0
                     buf = []
@@ -149,10 +154,16 @@ def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
                 if is_lean_fence:
                     lean_comment_depth = _update_lean_comment_depth(line, lean_comment_depth)
                 buf.append(line)
+        offset = line_end
 
     if in_fence:
-        blocks.append((fence_tag, "\n".join(buf), False))
+        blocks.append((fence_tag, "\n".join(buf), False, fence_start, len(text)))
     return blocks
+
+
+def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
+    """Scan line-anchored markdown fenced code blocks as `(tag_lower, body, is_closed)`."""
+    return [(tag, body, is_closed) for tag, body, is_closed, _, _ in _scan_fenced_spans(text)]
 
 
 def _lang_matches(tag: str, lang: str) -> bool:
@@ -330,55 +341,87 @@ def _looks_like_bare_lean(text: str) -> bool:
     return _looks_like_lean_code(text)
 
 
-def _try_parse_json_object(raw: str, *, required_keys: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+def _iter_json_candidates(raw: str) -> Iterator[Dict[str, Any]]:
+    """Yield JSON dict candidates in reverse document order.
+
+    A whole-string JSON object is yielded directly. Otherwise, closed
+    ` ```json``` ` / untagged fences and unfenced `raw_decode` objects outside
+    every code fence (so non-JSON fences such as ` ```lean``` ` docstrings are
+    never mined as JSON) are collected in document order and yielded last-first.
+    """
     stripped = raw.strip()
     if not stripped:
-        return None
-
-    def _matches(obj: Dict[str, Any]) -> bool:
-        return not required_keys or any(k in obj for k in required_keys)
+        return
 
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
-            if isinstance(obj, dict) and _matches(obj):
-                return obj
+            if isinstance(obj, dict):
+                yield obj
+                return
         except json.JSONDecodeError:
             pass
 
-    for tag, body, is_closed in reversed(_scan_fenced_blocks(stripped)):
-        if not is_closed or tag not in ("json", ""):
-            continue
-        candidate = body.strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            obj = json.loads(candidate)
-            if isinstance(obj, dict) and _matches(obj):
-                return obj
-        except json.JSONDecodeError:
-            continue
-
-    # Fallback: scan for trailing/multi-line JSON objects (e.g. `agy --output-format stream-json
-    # --json-schema` responses with mid-turn progress prose or duplicate newline-separated JSON).
     decoder = json.JSONDecoder()
-    found: List[Dict[str, Any]] = []
-    idx = 0
-    while True:
-        pos = stripped.find("{", idx)
-        if pos == -1:
-            break
-        try:
-            obj, end = decoder.raw_decode(stripped, pos)
-        except json.JSONDecodeError:
-            idx = pos + 1
-            continue
-        if isinstance(obj, dict) and _matches(obj):
-            found.append(obj)
-        idx = end
-    if found:
-        return found[-1]
+    candidates: List[Dict[str, Any]] = []
+
+    def _collect_unfenced(segment: str) -> None:
+        idx = 0
+        while True:
+            pos = segment.find("{", idx)
+            if pos == -1:
+                break
+            try:
+                obj, end = decoder.raw_decode(segment, pos)
+            except json.JSONDecodeError:
+                idx = pos + 1
+                continue
+            if isinstance(obj, dict):
+                candidates.append(obj)
+            idx = end
+
+    cursor = 0
+    for tag, body, is_closed, start, end in _scan_fenced_spans(stripped):
+        if start > cursor:
+            _collect_unfenced(stripped[cursor:start])
+        if is_closed and tag in ("json", ""):
+            candidate = body.strip()
+            if candidate.startswith("{"):
+                try:
+                    obj = json.loads(candidate)
+                    if isinstance(obj, dict):
+                        candidates.append(obj)
+                except json.JSONDecodeError:
+                    pass
+        cursor = end
+    if cursor < len(stripped):
+        _collect_unfenced(stripped[cursor:])
+
+    for obj in reversed(candidates):
+        yield obj
+
+
+def _select_json_object(
+    raw: str,
+    predicate: Callable[[Dict[str, Any]], bool],
+) -> Optional[Dict[str, Any]]:
+    """Return the latest JSON dict candidate in document order satisfying `predicate`."""
+    for obj in _iter_json_candidates(raw):
+        if predicate(obj):
+            return obj
     return None
+
+
+_PROVER_SCHEMA_KEYS = frozenset({"status", "lean_code", "counterexample", "summary"})
+_LEAN_MODULE_SCHEMA_KEYS = frozenset({"lean_code", "summary"})
+_RTL_PATCH_SCHEMA_KEYS = frozenset({"rtl_code", "summary"})
+
+
+def _is_prover_payload(obj: Dict[str, Any]) -> bool:
+    return (
+        set(obj.keys()) == _PROVER_SCHEMA_KEYS
+        and obj.get("status") in ("proof", "counterexample", "error")
+    )
 
 
 def _unwrap_lean_field(code: str) -> str:
@@ -433,8 +476,8 @@ def parse_prover_response(
     letting them overwrite `.lean` proof files or trigger false bug reports.
     """
     operand_names, _ = _normalize_operand_bounds(operand_specs)
-    obj = _try_parse_json_object(raw, required_keys=("status",))
-    if obj is not None and obj.get("status") in ("proof", "counterexample", "error"):
+    obj = _select_json_object(raw, _is_prover_payload)
+    if obj is not None:
         status = str(obj["status"])
         summary = str(obj.get("summary") or "")
         if status == "counterexample":
@@ -501,12 +544,16 @@ def parse_prover_response(
 
 def parse_lean_module_response(raw: str) -> str:
     """Parse structured JSON or strict ```lean``` IR module output (never raw prose)."""
-    obj = _try_parse_json_object(raw, required_keys=("lean_code",))
+    obj = _select_json_object(
+        raw,
+        lambda o: (
+            set(o.keys()) == _LEAN_MODULE_SCHEMA_KEYS
+            and isinstance(o.get("lean_code"), str)
+            and bool(_unwrap_lean_field(o["lean_code"]))
+        ),
+    )
     if obj is not None:
-        raw_lc = obj.get("lean_code")
-        if isinstance(raw_lc, str):
-            return _unwrap_lean_field(raw_lc)
-        return ""
+        return _unwrap_lean_field(obj["lean_code"])
     strict_lean = extract_code_block(raw, "lean", strict_lang=True)
     if strict_lean and _looks_like_lean_code(strict_lean):
         return strict_lean
@@ -524,22 +571,30 @@ def _looks_like_rtl(text: str) -> bool:
     return bool(_VERILOG_MODULE_RE.search(text) or _VHDL_ENTITY_RE.search(text))
 
 
+def _extract_rtl_field(val: str) -> str:
+    code = val.strip()
+    if not code:
+        return ""
+    if code.startswith("```"):
+        blocks = _scan_fenced_blocks(code)
+        if blocks and _looks_like_rtl(blocks[-1][1]):
+            return blocks[-1][1].strip() + "\n"
+        return ""
+    return code + "\n" if _looks_like_rtl(code) else ""
+
+
 def parse_rtl_patch_response(raw: str) -> str:
     """Parse structured JSON or fenced RTL patch output (never raw JSON or prose refusals)."""
-    obj = _try_parse_json_object(raw, required_keys=("rtl_code",))
+    obj = _select_json_object(
+        raw,
+        lambda o: (
+            set(o.keys()) == _RTL_PATCH_SCHEMA_KEYS
+            and isinstance(o.get("rtl_code"), str)
+            and bool(_extract_rtl_field(o["rtl_code"]))
+        ),
+    )
     if obj is not None:
-        rtl_val = obj.get("rtl_code")
-        if not isinstance(rtl_val, str):
-            return ""
-        code = rtl_val.strip()
-        if not code:
-            return ""
-        if code.startswith("```"):
-            blocks = _scan_fenced_blocks(code)
-            if blocks and _looks_like_rtl(blocks[-1][1]):
-                return blocks[-1][1].strip() + "\n"
-            return ""
-        return code + "\n" if _looks_like_rtl(code) else ""
+        return _extract_rtl_field(obj["rtl_code"])
     blocks = _scan_fenced_blocks(raw)
     closed = [b for b in blocks if b[2] and b[0] != "json" and _looks_like_rtl(b[1])]
     if closed:
@@ -645,6 +700,7 @@ def build_prove_edge_prompt(
     feedback: Optional[str] = None,
     structured_json: bool = False,
     forbid_canonical_writes: bool = False,
+    is_continuation: bool = False,
 ) -> str:
     tool_hint = (
         "Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
@@ -680,6 +736,15 @@ def build_prove_edge_prompt(
         if feedback
         else ""
     )
+    sources_block = (
+        "(LHS/RHS Lean sources were already provided earlier in this conversation; "
+        "reuse them and fix the error above.)\n"
+        if is_continuation
+        else (
+            f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
+            f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
+        )
+    )
     return (
         f"Write a complete Lean 4 proof module `{edge.lean_module}`.\n"
         f"Wrap theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
@@ -689,8 +754,7 @@ def build_prove_edge_prompt(
         f"{write_hint}"
         f"{output_hint}"
         f"{feedback_block}"
-        f"LHS ({lhs.lean_module}):\n```lean\n{lhs.lean_code}\n```\n"
-        f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
+        f"{sources_block}"
     )
 
 

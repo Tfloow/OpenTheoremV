@@ -711,6 +711,7 @@ class _AGYCLISession:
             feedback=feedback,
             structured_json=True,
             forbid_canonical_writes=True,
+            is_continuation=bool(conversation_id),
         )
         action = f"prove({edge.edge_key})"
         model_slug = normalize_cli_model(self._config.prover_model, effort=self._config.effort)
