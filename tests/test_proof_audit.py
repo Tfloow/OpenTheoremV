@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from verification.proof_audit import (
+    build_edge_audit_snippet,
     count_theorems,
     discover_proof_files,
     is_allowed_axiom,
     parse_axiom_audit,
     scan_forbidden_tokens,
     strip_lean_comments,
+    verify_edge_theorem,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -81,3 +86,131 @@ def test_repo_lean_sources_have_zero_forbidden_tokens_and_discover_proofs():
     assert scan_forbidden_tokens(src_dir, repo_root=REPO_ROOT) == []
     discovered = discover_proof_files(src_dir)
     assert (src_dir / "SmokeTest.lean") in discovered
+
+
+def test_build_edge_audit_snippet_deduplicates_imports_and_checks_statement():
+    snippet = build_edge_audit_snippet(
+        edge_module="TheoremV.Proofs.Foo.Edge_IR1_to_REF",
+        theorem_name="ir1_eq_ref",
+        ref_module="TheoremV.Ref.Foo",
+        ref_input_type="TheoremV.Ref.Foo.Input",
+        lhs_module="TheoremV.Proofs.Foo.IR1",
+        lhs_qualified_fn="TheoremV.Proofs.Foo.IR1.eval",
+        rhs_module="TheoremV.Ref.Foo",
+        rhs_qualified_fn="TheoremV.Ref.Foo.eval",
+    )
+    assert snippet.count("import TheoremV.Ref.Foo") == 1
+    assert "example (inp : TheoremV.Ref.Foo.Input) : TheoremV.Proofs.Foo.IR1.eval inp = TheoremV.Ref.Foo.eval inp :=" in snippet
+    assert "TheoremV.Proofs.Foo.Edge_IR1_to_REF.ir1_eq_ref inp" in snippet
+    assert "#print axioms TheoremV.Proofs.Foo.Edge_IR1_to_REF.ir1_eq_ref" in snippet
+
+
+def test_verify_edge_theorem_rejects_type_mismatch_and_accepts_valid_statement(tmp_path: Path):
+    seen_inputs: list[str | None] = []
+
+    def bad_type_runner(cmd, cwd, timeout_s, input_text=None):
+        seen_inputs.append(input_text)
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "error: application type mismatch\n  duv_eq_ir1 inp\nargument has type Input, expected function",
+        )
+
+    bad = verify_edge_theorem(
+        tmp_path,
+        edge_module="TheoremV.Proofs.Foo.Edge",
+        theorem_name="duv_eq_ir1",
+        ref_module="TheoremV.Ref.Foo",
+        ref_input_type="TheoremV.Ref.Foo.Input",
+        lhs_module="TheoremV.Proofs.Foo.DuvWrapper",
+        lhs_qualified_fn="TheoremV.Proofs.Foo.DuvWrapper.eval",
+        rhs_module="TheoremV.Proofs.Foo.IR1",
+        rhs_qualified_fn="TheoremV.Proofs.Foo.IR1.eval",
+        runner=bad_type_runner,
+    )
+    assert not bad.passed
+    assert not bad.type_check_passed
+    assert "Theorem type check failed" in bad.error_message
+    assert seen_inputs[0] and "duv_eq_ir1 inp" in seen_inputs[0]
+
+    def ok_runner(cmd, cwd, timeout_s, input_text=None):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            "'TheoremV.Proofs.Foo.Edge.duv_eq_ir1' depends on axioms: [propext]\n",
+            "",
+        )
+
+    good = verify_edge_theorem(
+        tmp_path,
+        edge_module="TheoremV.Proofs.Foo.Edge",
+        theorem_name="duv_eq_ir1",
+        ref_module="TheoremV.Ref.Foo",
+        ref_input_type="TheoremV.Ref.Foo.Input",
+        lhs_module="TheoremV.Proofs.Foo.DuvWrapper",
+        lhs_qualified_fn="TheoremV.Proofs.Foo.DuvWrapper.eval",
+        rhs_module="TheoremV.Proofs.Foo.IR1",
+        rhs_qualified_fn="TheoremV.Proofs.Foo.IR1.eval",
+        runner=ok_runner,
+    )
+    assert good.passed
+    assert good.type_check_passed
+    assert good.disallowed_axioms == {}
+
+
+def test_prove_edges_parallel_rejects_trivial_true_theorem_and_skips_cache(tmp_path: Path):
+    from agent.llm_backend import TokenUsage
+    from agent.models import IRNode, ProofEdge, ProverResponse
+    from agent.subagent_prover import prove_edges_parallel
+    from scripts.verify_phase2 import build_phase2_tasks
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+    ir1 = IRNode("IR1", "temporal_ir", f"{task.proof_namespace}.IR1", f"{task.proof_namespace}.IR1", "eval")
+    edge = ProofEdge(
+        "DUV",
+        "IR1",
+        "duv_eq_ir1",
+        f"{task.proof_namespace}.Edge_TypeCheck",
+        fingerprint="fp_type_check",
+    )
+
+    seen_feedback: list[str | None] = []
+
+    class TrivialProver:
+        async def prove_edge(self, task, lhs, rhs, edge, *, feedback=None, conversation_id=None, attempt=1):
+            seen_feedback.append(feedback)
+            return ProverResponse(
+                status="proof",
+                lean_code="theorem duv_eq_ir1 : True := trivial\n",
+            ), TokenUsage(input_tokens=5)
+
+    def fake_subproc(cmd, cwd, timeout_s, input_text=None):
+        if cmd[1] == "build":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        assert cmd == ["lake", "env", "lean", "--stdin"]
+        assert input_text is not None and "duv_eq_ir1 inp" in input_text
+        return subprocess.CompletedProcess(cmd, 1, "", "error: type mismatch: True vs eq")
+
+    proof_cache = {}
+    with patch("agent.subagent_prover._run_subprocess", side_effect=fake_subproc):
+        results, _ = asyncio.run(
+            prove_edges_parallel(
+                task,
+                {"DUV": duv, "IR1": ir1},
+                [edge],
+                TrivialProver(),
+                tmp_path,
+                proof_cache,
+                timeout_s=5.0,
+                max_edge_retries=1,
+            )
+        )
+
+    assert results[0].status == "error"
+    assert results[0].attempts == 2
+    assert "Theorem type check failed" in results[0].error_message
+    assert seen_feedback[0] is None
+    assert seen_feedback[1] is not None and "Theorem type check failed" in seen_feedback[1]
+    assert "fp_type_check" not in proof_cache

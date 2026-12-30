@@ -22,10 +22,9 @@ from typing import Dict, List, Optional, Tuple
 from agent.llm_backend import AgentSession, TokenUsage, validate_counterexample
 from agent.models import EdgeProofResult, IRNode, ProofEdge, ProverResponse, VerificationTask
 from verification.proof_audit import (
-    count_theorems,
     lean_env,
-    parse_axiom_audit,
     scan_forbidden_tokens,
+    verify_edge_theorem,
 )
 
 logger = logging.getLogger("theoremv.prover")
@@ -83,11 +82,17 @@ def extract_counterexample_from_lean_output(
     return None
 
 
-def _run_subprocess(cmd: List[str], cwd: Path, timeout_s: float) -> subprocess.CompletedProcess[str]:
+def _run_subprocess(
+    cmd: List[str],
+    cwd: Path,
+    timeout_s: float,
+    input_text: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         cwd=cwd,
         env=lean_env(),
+        input=input_text,
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -384,8 +389,7 @@ async def _prove_single_edge(
                         total_usage,
                     )
 
-                # Kernel check via `lake build <module>` + `lake env lean <rel_path>` for `#print axioms`
-                rel_path = str(proof_path.relative_to(lean_dir))
+                # Kernel check via `lake build <module>` + `lake env lean --stdin` (statement type + `#print axioms`)
                 t_build = time.perf_counter()
                 try:
                     build_res = await asyncio.to_thread(
@@ -459,7 +463,18 @@ async def _prove_single_edge(
 
                 try:
                     audit_res = await asyncio.to_thread(
-                        _run_subprocess, ["lake", "env", "lean", rel_path], lean_dir, timeout_s
+                        verify_edge_theorem,
+                        lean_dir,
+                        edge_module=edge.lean_module,
+                        theorem_name=edge.theorem_name,
+                        ref_module=task.ref_spec.lean_module,
+                        ref_input_type=f"{task.ref_spec.lean_namespace}.Input",
+                        lhs_module=lhs.lean_module,
+                        lhs_qualified_fn=lhs.qualified_fn,
+                        rhs_module=rhs.lean_module,
+                        rhs_qualified_fn=rhs.qualified_fn,
+                        timeout_s=timeout_s,
+                        runner=_run_subprocess,
                     )
                 except subprocess.TimeoutExpired:
                     return (
@@ -472,23 +487,16 @@ async def _prove_single_edge(
                             build_s=round(total_build_s, 3),
                             elapsed_s=round(time.perf_counter() - t0, 3),
                             tokens_used=total_usage.total,
-                            error_message=f"Lean axiom audit timed out after {timeout_s}s",
+                            error_message=f"Lean kernel check timed out after {timeout_s}s",
                             attempts=attempt,
                         ),
                         total_usage,
                     )
-                combined_audit = f"{audit_res.stdout}\n{audit_res.stderr}"
-                audited, disallowed = parse_axiom_audit(combined_audit)
-                full_thm = f"{edge.lean_module}.{edge.theorem_name}"
-                target_audited = full_thm in audited or edge.theorem_name in audited
-                if audit_res.returncode != 0 or disallowed or not target_audited:
+                if not audit_res.passed:
                     proof_path.unlink(missing_ok=True)
-                    last_err = (
-                        f"Axiom audit failed for {edge.lean_module}: "
-                        f"target={full_thm}, audited={sorted(audited.keys())}, disallowed={disallowed}"
-                    )
+                    last_err = audit_res.error_message
                     logger.warning(
-                        "[edge %s] axiom audit failed on attempt %d/%d: %s",
+                        "[edge %s] theorem/axiom audit failed on attempt %d/%d: %s",
                         edge.edge_key,
                         attempt,
                         max_attempts,
