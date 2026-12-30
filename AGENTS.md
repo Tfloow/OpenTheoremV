@@ -32,7 +32,7 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 3. **Translator soundness gate.** Every compiled Lean 4 RTL model must pass bit-exact cocotb differential validation over at least 10,000 cycles with 0 mismatches before proof search begins.
 4. **Confirmed bug standard.** Reproduce any reported RTL defect on the original unmodified RTL using cocotb against the native reference model.
 5. **Sequential commits.** Commit changes sequentially in atomic commits after each milestone or change set. Keep main clean, use dedicated branch for fixes, new features, phases implementations, ... Once a milestone/fix/... is ready, push the branch, open a PR, explain what you did using `/teach` skill. For smaller code fix, use main, for proof of concept and scratch code use a working tree.
-6. **CHANGELOG** Keep a clear and comprehensible CHANGELOG.md with one line summary per commit with 3 line in-depth summary. Structure: `commit-id: change-description \n long-change-description`.
+6. **CHANGELOG** Keep a clear and comprehensible CHANGELOG.md with one line summary per commit with 3 line in-depth summary. Structure: `commit-id: change-description \n long-change-description`. If the changes modifies the end-user API entrypoint, update the `README.md` to keep it up to date.
 
 ## Rules and enforcement
 
