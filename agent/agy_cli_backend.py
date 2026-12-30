@@ -90,7 +90,7 @@ def _extract_json_payload(raw: str) -> Optional[Dict[str, Any]]:
         pass
 
     # Try NDJSON line-by-line from the end first (fast path for `stream-json`).
-    payload: Optional[Dict[str, Any]] = None
+    fallback_payload: Optional[Dict[str, Any]] = None
     for line in reversed(raw.splitlines()):
         line = line.strip()
         if not line.startswith("{"):
@@ -100,14 +100,19 @@ def _extract_json_payload(raw: str) -> Optional[Dict[str, Any]]:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
-            if obj.get("event") == "result" or "response" in obj or "result" in obj:
+            if (
+                obj.get("event") == "result"
+                or "response" in obj
+                or "result" in obj
+                or "error" in obj
+                or "status" in obj
+            ):
                 return obj
-            if payload is None:
-                payload = obj
-    if payload is not None:
-        return payload
+            if fallback_payload is None:
+                fallback_payload = obj
 
-    # Fallback: scan for pretty-printed multi-line JSON objects after leading log lines.
+    # Fallback: scan for pretty-printed multi-line JSON objects after leading log lines / init events.
+    payload: Optional[Dict[str, Any]] = None
     decoder = json.JSONDecoder()
     idx = 0
     while True:
@@ -122,7 +127,7 @@ def _extract_json_payload(raw: str) -> Optional[Dict[str, Any]]:
         if isinstance(obj, dict):
             payload = obj
         idx = end
-    return payload
+    return payload if payload is not None else fallback_payload
 
 
 def _extract_cli_error(payload: Dict[str, Any]) -> Optional[str]:
@@ -248,6 +253,9 @@ def _log_stream_event(line: str, label: str) -> None:
         )
 
 
+_MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
+
+
 async def _default_subprocess_runner(
     cmd: List[str],
     cwd: Path,
@@ -258,6 +266,7 @@ async def _default_subprocess_runner(
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        limit=_MAX_STREAM_LINE_BYTES,
     )
     assert proc.stdout is not None and proc.stderr is not None
     # Give `agy --print-timeout` a 15s grace buffer to flush its final JSON cleanly
@@ -495,11 +504,14 @@ class _AGYCLISession:
         if payload is not None:
             cli_err = _extract_cli_error(payload)
             if cli_err:
+                result_obj = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+                err_conv_raw = result_obj.get("conversation_id") or payload.get("conversation_id") or conv_id
+                err_conv_id = str(err_conv_raw) if err_conv_raw else None
                 self._record_trace(
                     role=role,
                     action=action,
                     model=model_slug,
-                    conversation_id=conv_id,
+                    conversation_id=err_conv_id,
                     attempt=attempt,
                     elapsed_s=time.perf_counter() - t0,
                     status="error",

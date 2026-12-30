@@ -273,7 +273,7 @@ async def _prove_single_edge(
                     prover_conv_id = resp.conversation_id
 
                 # Structured counterexample reported directly by the prover -> triage via Lean + cocotb
-                if resp.status == "counterexample" and resp.counterexample:
+                if resp.status == "counterexample" and resp.counterexample is not None:
                     logger.info(
                         "[edge %s] prover reported counterexample %s on attempt %d",
                         edge.edge_key,

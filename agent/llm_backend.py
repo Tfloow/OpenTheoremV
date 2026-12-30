@@ -15,6 +15,7 @@ Divergence from `paper.pdf` (tracked in `AGENTS.md`):
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -50,21 +51,72 @@ class TokenUsage:
         )
 
 
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})([a-zA-Z0-9_+-]*)[ \t]*$")
-_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"(?m)^[ \t]*(`{3,})([a-zA-Z0-9_+-]*)[ \t]*$")
+_FENCE_CLOSE_RE = re.compile(r"(?m)^[ \t]*(`{3,})[ \t]*$")
+
+
+def _update_lean_comment_depth(line: str, depth: int) -> int:
+    """Update Lean 4 nested `/- ... -/` block comment depth across a single line."""
+    i = 0
+    n = len(line)
+    while i < n:
+        if depth == 0 and line[i : i + 2] == "--":
+            break
+        if line[i : i + 2] == "/-":
+            depth += 1
+            i += 2
+            continue
+        if line[i : i + 2] == "-/" and depth > 0:
+            depth -= 1
+            i += 2
+            continue
+        i += 1
+    return depth
+
+
+def _strip_lean_comments(text: str) -> str:
+    """Remove Lean 4 nested `/- ... -/` block comments and `--` line comments."""
+    out: List[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        if depth == 0 and text[i : i + 2] == "--":
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if text[i : i + 2] == "/-":
+            depth += 1
+            i += 2
+            continue
+        if text[i : i + 2] == "-/" and depth > 0:
+            depth -= 1
+            i += 2
+            continue
+        if depth == 0:
+            out.append(text[i])
+        elif text[i] == "\n":
+            out.append("\n")
+        i += 1
+    return "".join(out)
 
 
 def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
     """Scan line-anchored markdown fenced code blocks as `(tag_lower, body, is_closed)`.
 
-    Tracks nested tagged fences (e.g. a ```` ```lean ```` example inside a Lean
-    `/-! ... -/` docstring) so inner doc fences never truncate the outer block.
+    Tracks nested fences (including untagged fences inside Lean `/- ... -/`
+    docstrings and tagged fences of equal or greater length) so inner doc
+    examples never truncate or mis-close the outer block.
     """
     blocks: List[Tuple[str, str, bool]] = []
     in_fence = False
     fence_len = 0
     fence_tag = ""
     depth = 0
+    lean_comment_depth = 0
     buf: List[str] = []
 
     for line in text.splitlines():
@@ -75,21 +127,27 @@ def _scan_fenced_blocks(text: str) -> List[Tuple[str, str, bool]]:
                 fence_len = len(m.group(1))
                 fence_tag = m.group(2).lower()
                 depth = 1
+                lean_comment_depth = 0
                 buf = []
         else:
+            is_lean_fence = fence_tag in ("lean", "lean4")
             m_close = _FENCE_CLOSE_RE.match(line)
-            if m_close and len(m_close.group(1)) >= fence_len:
+            if m_close and len(m_close.group(1)) >= fence_len and not (is_lean_fence and lean_comment_depth > 0):
                 depth -= 1
                 if depth == 0:
                     blocks.append((fence_tag, "\n".join(buf), True))
                     in_fence = False
+                    lean_comment_depth = 0
                     buf = []
                 else:
                     buf.append(line)
             else:
-                m_open = _FENCE_OPEN_RE.match(line)
-                if m_open and m_open.group(2):
-                    depth += 1
+                if not (is_lean_fence and lean_comment_depth > 0):
+                    m_open = _FENCE_OPEN_RE.match(line)
+                    if m_open and m_open.group(2) and len(m_open.group(1)) >= fence_len:
+                        depth += 1
+                if is_lean_fence:
+                    lean_comment_depth = _update_lean_comment_depth(line, lean_comment_depth)
                 buf.append(line)
 
     if in_fence:
@@ -210,16 +268,23 @@ def build_prover_json_schema(operand_specs: Sequence[Any]) -> Dict[str, Any]:
 
 
 _NON_LEAN_LANG_RE = re.compile(
-    r"(?im)^[ \t]*(?:"
-    r"library[ \t]+ieee\b|"
-    r"entity[ \t]+\w+[ \t]+is\b|"
-    r"architecture[ \t]+\w+[ \t]+of\b|"
-    r"module[ \t]+\w+|"
+    r"(?m)^[ \t]*(?:"
+    r"(?i:library[ \t]+ieee\b)|"
+    r"(?i:entity[ \t]+\w+[ \t]+is\b)|"
+    r"(?i:architecture[ \t]+\w+[ \t]+of\b)|"
+    r"module[ \t]+[A-Za-z_]\w*[ \t]*(?:#[ \t]*\(|\(|;)|"
     r"endmodule\b|"
     r"always_ff\b|"
     r"always_comb\b|"
-    r"def[ \t]+[A-Za-z_]\w*[ \t]*\([^)]*\)[ \t]*:"
+    r"def[ \t]+[A-Za-z_]\w*\([^:\n]*\)[ \t]*:(?!=)"
     r")"
+)
+_LEAN_TOPLEVEL_START_RE = re.compile(
+    r"^(?:import|namespace|section|open|set_option|universe|variable|variables|"
+    r"theorem|lemma|def|abbrev|structure|inductive|class|instance|example|"
+    r"private|protected|noncomputable|partial|unsafe|attribute|@\[|"
+    r"macro|syntax|notation|declare_syntax_cat|elab|mutual|end|opaque|axiom)\b"
+    r"|^@\["
 )
 _LEAN_DECL_WITH_DEF_RE = re.compile(
     r"(?m)^[ \t]*(?:(?:private|protected|noncomputable|partial|unsafe)[ \t]+)*"
@@ -231,7 +296,6 @@ _LEAN_STRUCT_RE = re.compile(
 _LEAN_IMPORT_RE = re.compile(r"(?m)^[ \t]*import[ \t]+[A-Z][A-Za-z0-9_.]*[ \t]*$")
 _LEAN_NS_RE = re.compile(r"(?m)^[ \t]*namespace[ \t]+[A-Z][A-Za-z0-9_.]*[ \t]*$")
 _LEAN_SET_OPTION_RE = re.compile(r"(?m)^[ \t]*set_option[ \t]+[A-Za-z][A-Za-z0-9_.]*[ \t]+")
-_LEAN_PRINT_AXIOMS_RE = re.compile(r"(?m)^[ \t]*#print[ \t]+axioms[ \t]+[A-Za-z][A-Za-z0-9_.]*")
 
 
 def _looks_like_lean_code(text: str) -> bool:
@@ -242,34 +306,46 @@ def _looks_like_lean_code(text: str) -> bool:
     first_line = stripped.splitlines()[0].strip()
     if re.match(r"^-{3,}$", first_line):
         return False
-    if _NON_LEAN_LANG_RE.search(stripped):
+    code_only = _strip_lean_comments(stripped).strip()
+    if not code_only:
         return False
-    has_decl = bool(_LEAN_DECL_WITH_DEF_RE.search(stripped) and ":=" in stripped)
+    if _NON_LEAN_LANG_RE.search(code_only):
+        return False
+    first_code_line = code_only.splitlines()[0].strip()
+    if not _LEAN_TOPLEVEL_START_RE.match(first_code_line):
+        return False
+    has_decl = bool(_LEAN_DECL_WITH_DEF_RE.search(code_only) and ":=" in code_only)
     return (
         has_decl
-        or bool(_LEAN_STRUCT_RE.search(stripped))
-        or bool(_LEAN_IMPORT_RE.search(stripped))
-        or bool(_LEAN_NS_RE.search(stripped))
-        or bool(_LEAN_SET_OPTION_RE.search(stripped))
-        or bool(_LEAN_PRINT_AXIOMS_RE.search(stripped))
+        or bool(_LEAN_STRUCT_RE.search(code_only))
+        or bool(_LEAN_IMPORT_RE.search(code_only))
+        or bool(_LEAN_NS_RE.search(code_only))
+        or bool(_LEAN_SET_OPTION_RE.search(code_only))
     )
 
 
 def _looks_like_bare_lean(text: str) -> bool:
+    if _FENCE_OPEN_RE.search(_strip_lean_comments(text)):
+        return False
     return _looks_like_lean_code(text)
 
 
-def _try_parse_json_object(raw: str) -> Optional[Dict[str, Any]]:
+def _try_parse_json_object(raw: str, *, required_keys: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
     stripped = raw.strip()
     if not stripped:
         return None
+
+    def _matches(obj: Dict[str, Any]) -> bool:
+        return not required_keys or any(k in obj for k in required_keys)
+
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and _matches(obj):
                 return obj
         except json.JSONDecodeError:
             pass
+
     for tag, body, is_closed in reversed(_scan_fenced_blocks(stripped)):
         if not is_closed or tag not in ("json", ""):
             continue
@@ -278,10 +354,30 @@ def _try_parse_json_object(raw: str) -> Optional[Dict[str, Any]]:
             continue
         try:
             obj = json.loads(candidate)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and _matches(obj):
                 return obj
         except json.JSONDecodeError:
             continue
+
+    # Fallback: scan for trailing/multi-line JSON objects (e.g. `agy --output-format stream-json
+    # --json-schema` responses with mid-turn progress prose or duplicate newline-separated JSON).
+    decoder = json.JSONDecoder()
+    found: List[Dict[str, Any]] = []
+    idx = 0
+    while True:
+        pos = stripped.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(stripped, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict) and _matches(obj):
+            found.append(obj)
+        idx = end
+    if found:
+        return found[-1]
     return None
 
 
@@ -289,14 +385,11 @@ def _unwrap_lean_field(code: str) -> str:
     stripped = code.strip()
     if not stripped:
         return ""
-    if stripped.startswith("```"):
+    if _FENCE_OPEN_RE.search(_strip_lean_comments(stripped)):
         fenced = extract_code_block(stripped, "lean", strict_lang=True)
         return fenced if (fenced and _looks_like_lean_code(fenced)) else ""
     if _looks_like_lean_code(stripped):
         return stripped + "\n"
-    if "```" in stripped:
-        fenced = extract_code_block(stripped, "lean", strict_lang=True)
-        return fenced if (fenced and _looks_like_lean_code(fenced)) else ""
     return ""
 
 
@@ -313,7 +406,7 @@ def parse_prover_response(
     letting them overwrite `.lean` proof files or trigger false bug reports.
     """
     operand_names, max_vals = _normalize_operand_bounds(operand_specs)
-    obj = _try_parse_json_object(raw)
+    obj = _try_parse_json_object(raw, required_keys=("status",))
     if obj is not None and obj.get("status") in ("proof", "counterexample", "error"):
         status = str(obj["status"])
         summary = str(obj.get("summary") or "")
@@ -322,18 +415,22 @@ def parse_prover_response(
             if isinstance(cex_raw, dict):
                 cex: Dict[str, int] = {}
                 invalid_reason: Optional[str] = None
-                for name in operand_names:
-                    val = cex_raw.get(name)
-                    if isinstance(val, bool) or not isinstance(val, int):
-                        invalid_reason = f"non-integer operand {name!r}={val!r}"
-                        break
-                    if val < 0:
-                        invalid_reason = f"negative operand {name}={val}"
-                        break
-                    if name in max_vals and val > max_vals[name]:
-                        invalid_reason = f"operand {name}={val} exceeds max {max_vals[name]}"
-                        break
-                    cex[name] = val
+                extra_keys = sorted(set(cex_raw.keys()) - set(operand_names))
+                if extra_keys:
+                    invalid_reason = f"unexpected operand keys {extra_keys}"
+                else:
+                    for name in operand_names:
+                        val = cex_raw.get(name)
+                        if isinstance(val, bool) or not isinstance(val, int):
+                            invalid_reason = f"non-integer operand {name!r}={val!r}"
+                            break
+                        if val < 0:
+                            invalid_reason = f"negative operand {name}={val}"
+                            break
+                        if name in max_vals and val > max_vals[name]:
+                            invalid_reason = f"operand {name}={val} exceeds max {max_vals[name]}"
+                            break
+                        cex[name] = val
                 if invalid_reason is None and (not operand_names or len(cex) == len(operand_names)):
                     return ProverResponse(
                         status="counterexample",
@@ -394,7 +491,7 @@ def parse_prover_response(
 
 def parse_lean_module_response(raw: str) -> str:
     """Parse structured JSON or strict ```lean``` IR module output (never raw prose)."""
-    obj = _try_parse_json_object(raw)
+    obj = _try_parse_json_object(raw, required_keys=("lean_code",))
     if obj is not None:
         raw_lc = obj.get("lean_code")
         if isinstance(raw_lc, str):
@@ -410,7 +507,7 @@ def parse_lean_module_response(raw: str) -> str:
 
 def parse_rtl_patch_response(raw: str) -> str:
     """Parse structured JSON or fenced RTL patch output (never raw JSON or prose refusals)."""
-    obj = _try_parse_json_object(raw)
+    obj = _try_parse_json_object(raw, required_keys=("rtl_code",))
     if obj is not None:
         rtl_val = obj.get("rtl_code")
         if not isinstance(rtl_val, str):
@@ -724,6 +821,20 @@ class AgentBackend(Protocol):
         ...
 
 
+def _filter_prove_edge_kwargs(target: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Filter optional `prove_edge` keyword arguments to those accepted by `target.prove_edge`."""
+    if not kwargs:
+        return {}
+    try:
+        sig = inspect.signature(target.prove_edge)
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
 class _FallbackSession:
     """Session wrapper that tries `primary` first and transparently falls back to `fallback`."""
 
@@ -798,15 +909,26 @@ class _FallbackSession:
         conversation_id: Optional[str] = None,
         attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
-        if feedback is None and conversation_id is None and attempt == 1:
-            return await self._call("prove_edge", task, lhs, rhs, edge)
         kwargs: Dict[str, Any] = {}
-        if feedback is not None or conversation_id is not None:
+        if feedback is not None:
             kwargs["feedback"] = feedback
+        if conversation_id is not None:
             kwargs["conversation_id"] = conversation_id
         if attempt != 1:
             kwargs["attempt"] = attempt
-        return await self._call("prove_edge", task, lhs, rhs, edge, **kwargs)
+        if not self.using_fallback and self._primary is not None:
+            try:
+                p_kwargs = _filter_prove_edge_kwargs(self._primary, kwargs)
+                return await self._primary.prove_edge(task, lhs, rhs, edge, **p_kwargs)
+            except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.using_fallback = True
+                self.fallback_reason = f"{type(exc).__name__}: {exc}"
+                logger.warning("Primary backend failed in prove_edge (%s); falling back to CLI backend.", exc)
+        fb = await self._get_fallback()
+        fb_kwargs = _filter_prove_edge_kwargs(fb, kwargs)
+        return await fb.prove_edge(task, lhs, rhs, edge, **fb_kwargs)
 
     async def diagnose_and_patch(
         self, task: VerificationTask, bug: BugConfirmationResult, rtl_source: str

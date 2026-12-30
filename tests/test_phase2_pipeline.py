@@ -1449,3 +1449,185 @@ def test_emit_end_to_end_composition_parenthesizes_three_and_four_edge_chains():
     _, _, code4 = emit_end_to_end_composition_lean(task, chain4, _edges_for(chain4))
     assert "Eq.trans Eq.trans" not in code4
     assert "  exact Eq.trans (Eq.trans (Eq.trans h0 h1) h2) h3" in code4
+
+
+def test_interrogate_pr2_regressions():
+    """Regression suite covering all PR #2 interrogation findings (parsers, fallback, prover, CLI traces)."""
+    import asyncio
+    import json
+    import tempfile
+    from contextlib import asynccontextmanager
+    from agent.agy_cli_backend import AGYCLIConfig, _AGYCLISession
+    from agent.llm_backend import (
+        FallbackAgentBackend,
+        TokenUsage,
+        extract_code_block,
+        parse_lean_module_response,
+        parse_prover_response,
+        parse_rtl_patch_response,
+    )
+    from agent.models import IRNode, ProofEdge, ProverResponse, TransactionProtocol, VerificationTask
+    from agent.run_artifacts import RunArtifactStore
+    from agent.subagent_prover import _prove_single_edge
+    from scripts.verify_phase2 import _make_restoring_div_ir1, _make_shift_add_mul_ir1
+    from verification.ref_translator import PortSpec, PythonRefSpec
+
+    task = build_phase2_tasks(soundness_cycles=10_000)[0]
+    op_ports = task.protocol.operand_ports
+
+    # 1. Lean 4 single-binder defs (including real IR1 generators) and `Module` inside docstrings are accepted
+    ir_mul = _make_shift_add_mul_ir1(task.proof_namespace, task.ref_spec.lean_module, task.ref_spec.lean_namespace)
+    ir_div = _make_restoring_div_ir1("TheoremV.Proofs.RestoringDiv", "TheoremV.Ref.RestoringDiv", "TheoremV.Ref.RestoringDiv")
+    assert parse_lean_module_response(json.dumps({"lean_code": ir_mul.lean_code, "summary": "ok"}))
+    assert parse_lean_module_response(json.dumps({"lean_code": ir_div.lean_code, "summary": "ok"}))
+    for lean_src in (
+        "import Std\ndef helper (x : BitVec 8) : BitVec 8 := x\ntheorem t : True := trivial\n",
+        "import Std\ndef helper (x : BitVec 8) := x\ntheorem t : True := trivial\n",
+        "/-!\nModule shift_add_mul proof\n-/\ntheorem t : True := trivial\n",
+    ):
+        resp = parse_prover_response(
+            json.dumps({"status": "proof", "lean_code": lean_src, "counterexample": None, "summary": "ok"}),
+            op_ports,
+        )
+        assert resp.status == "proof", lean_src
+
+    # 2. Multi-line stream-json responses (prose + JSON line, duplicate JSON lines, diagnostic fence + RTL JSON)
+    valid_proof = json.dumps(
+        {"status": "proof", "lean_code": "theorem duv_eq_ir1 : True := trivial", "counterexample": None, "summary": "ok"}
+    )
+    assert parse_prover_response("Testing in /tmp/Edge.lean.\n" + valid_proof + "\n", op_ports).status == "proof"
+    assert parse_prover_response(valid_proof + "\n" + valid_proof + "\n", op_ports).status == "proof"
+    ir_json = json.dumps({"lean_code": "namespace IR1\ndef eval := 0\nend IR1", "summary": "ok"})
+    assert "namespace IR1" in parse_lean_module_response("Testing IR1...\n" + ir_json + "\n")
+    rtl_mixed = (
+        "Found bug:\n```verilog\nacc <= acc ^ 1;\n```\n"
+        + json.dumps({"rtl_code": "module fixed; endmodule", "summary": "ok"})
+    )
+    assert parse_rtl_patch_response(rtl_mixed) == "module fixed; endmodule\n"
+
+    # 3. `#print axioms` snippets and prose with `example ... :=` or `import` are rejected
+    for bad in (
+        "```lean\n#print axioms TheoremV.Proofs.Foo.bar\n```\n",
+        json.dumps({"status": "proof", "lean_code": "#print axioms TheoremV.Proofs.Foo.bar", "counterexample": None, "summary": "ok"}),
+        "Verified!\n#print axioms TheoremV.Proofs.Foo.bar\nDone.",
+        "Found an RTL bug!\nexample input: a := 173, b := 222",
+        "Summary of findings:\nimport TheoremV.Ref.ShiftAddMul\nThe DUV has a bug.",
+    ):
+        assert parse_prover_response(bad, op_ports).status == "error", bad
+        assert parse_lean_module_response(bad) == "", bad
+
+    # 4. Fenced markdown rejected by strict_lang=True never falls through to bare-Lean acceptance
+    for fenced_bad in (
+        "```lean\ntheorem draft : True := sorry\n```\n```lean\ntheorem final : True := trivial\n",
+        "```lean\ntheorem t : True := trivial\n\nI verified it.\n",
+        "Here is the diff:\n```diff\nimport TheoremV.Ref.ShiftAddMul\n```\n",
+    ):
+        assert parse_prover_response(fenced_bad, op_ports).status == "error", fenced_bad
+        assert parse_lean_module_response(fenced_bad) == "", fenced_bad
+
+    # 5. JSON `lean_code` with leading prose before a fenced Lean block is unwrapped cleanly
+    prose_fence_json = json.dumps(
+        {
+            "status": "proof",
+            "lean_code": "Here is the proof:\n```lean\nimport Std\ntheorem t : True := trivial\n```",
+            "counterexample": None,
+            "summary": "ok",
+        }
+    )
+    r5 = parse_prover_response(prose_fence_json, op_ports)
+    assert r5.status == "proof"
+    assert r5.lean_code == "import Std\ntheorem t : True := trivial\n"
+
+    # 6. Nested fences inside Lean docstrings (untagged 3-tick and 3-tick inside 4-tick)
+    nested_untagged = "```lean\n/-!\nExample:\n```\nhello\n```\n-/\ntheorem t : True := by trivial\n```\n"
+    assert "theorem t : True := by trivial" in extract_code_block(nested_untagged, "lean", strict_lang=True)
+    four_tick = "````lean\nimport Std\n/-!\nExample:\n```lean\n#eval 1\n```\n-/\ntheorem t : True := trivial\n````\n"
+    assert extract_code_block(four_tick, "lean", strict_lang=True).startswith("import Std\n")
+    assert parse_prover_response(four_tick, op_ports).lean_code.startswith("import Std\n")
+
+    # 7. Unrelated JSON blocks do not discard valid fenced Lean/Verilog blocks
+    sdk_ir = 'Tool output:\n```json\n{"ok": true}\n```\n```lean\nnamespace IR1\ndef eval := 0\nend IR1\n```\n'
+    sdk_rtl = 'Bug inputs:\n```json\n{"a": 173, "b": 222}\n```\n```verilog\nmodule m; endmodule\n```\n'
+    assert parse_lean_module_response(sdk_ir) == "namespace IR1\ndef eval := 0\nend IR1\n"
+    assert parse_rtl_patch_response(sdk_rtl) == "module m; endmodule\n"
+
+    # 8, 9, 10. Async regressions: FallbackAgentBackend+legacy 4-arg prove_edge, 0-operand cex={}, CLI error conv_id
+    async def _run_async():
+        duv = IRNode("DUV", "duv", f"{task.proof_namespace}.DuvWrapper", f"{task.proof_namespace}.DuvWrapper", "eval")
+        ref = IRNode("REF", "ref", task.ref_spec.lean_module, task.ref_spec.lean_namespace, "eval")
+        edge = ProofEdge("DUV", "REF", "duv_eq_ref", f"{task.proof_namespace}.Edge_DUV_to_REF")
+
+        class FailingPrimary:
+            @asynccontextmanager
+            async def open_session(self, task, lean_dir, artifact_store=None):
+                raise RuntimeError("no sdk auth")
+                yield
+
+        class LegacySession:
+            async def prove_edge(self, task, lhs, rhs, edge):
+                return "", TokenUsage()
+
+        class LegacyBackend:
+            @asynccontextmanager
+            async def open_session(self, task, lean_dir, artifact_store=None):
+                yield LegacySession()
+
+        fb = FallbackAgentBackend(primary=FailingPrimary(), fallback=LegacyBackend())
+        with tempfile.TemporaryDirectory() as td:
+            async with fb.open_session(task, Path(td)) as sess:
+                res, _ = await _prove_single_edge(
+                    task, duv, ref, edge, sess, Path(td), {}, 5.0, asyncio.Semaphore(1), max_edge_retries=2
+                )
+                assert res.status == "error"
+                assert "TypeError" not in (res.error_message or "")
+
+        zero_task = VerificationTask(
+            task_id="zero_op",
+            rtl_files=(),
+            top="zero_op",
+            protocol=TransactionProtocol("clk", "rst", True, "start", "done", 1, (), (PortSpec("y", 8),), ("clk", "rst", "start"), ("y", "done")),
+            ref_spec=PythonRefSpec("TheoremV.Ref.Zero", "TheoremV.Ref.Zero", "zero_ref", Path("."), (), (PortSpec("y", 8),)),
+            duv_wrapper_fn="duv",
+            duv_lean_module="D",
+            duv_lean_namespace="D",
+            proof_namespace="TheoremV.Proofs.Zero",
+        )
+
+        class CexZeroSession:
+            async def prove_edge(self, task, lhs, rhs, edge, *, feedback=None, conversation_id=None, attempt=1):
+                return ProverResponse(status="counterexample", counterexample={}, summary="always false"), TokenUsage()
+
+        with tempfile.TemporaryDirectory() as td:
+            res_z, _ = await _prove_single_edge(
+                zero_task,
+                IRNode("DUV", "duv", "D", "D", "eval"),
+                IRNode("REF", "ref", "R", "R", "eval"),
+                ProofEdge("DUV", "REF", "duv_eq_ref", "TheoremV.Proofs.Zero.Edge_DUV_to_REF"),
+                CexZeroSession(),
+                Path(td),
+                {},
+                5.0,
+                asyncio.Semaphore(1),
+                max_edge_retries=2,
+            )
+            assert res_z.status == "counterexample"
+            assert res_z.counterexample == {}
+            assert res_z.attempts == 1
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RunArtifactStore(Path(td) / "runs", repo_root=Path(td))
+
+            async def err_runner(cmd, cwd, timeout_s):
+                return 0, json.dumps({"event": "result", "result": {"status": "ERROR", "error": "timeout", "conversation_id": "conv-new-123"}}) + "\n", ""
+
+            sess = _AGYCLISession(config=AGYCLIConfig(), workspace_dir=Path(td), runner=err_runner, task_id="t", artifact_store=store)
+            try:
+                await sess._invoke(model="gemini-helium-high", prompt="p", is_planner=False, action="prove(e)")
+                assert False, "expected RuntimeError"
+            except RuntimeError:
+                pass
+            tr = json.loads(store.traces_path.read_text(encoding="utf-8").strip())
+            assert tr["conversation_id"] == "conv-new-123"
+            assert tr["status"] == "error"
+
+    asyncio.run(_run_async())
