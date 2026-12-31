@@ -48,9 +48,42 @@ GEMINI_API_KEY=<key> uv run python scripts/verify_phase2.py --backend agy-sdk
 uv run python scripts/verify_phase2.py --backend agy-cli
 ```
 
+## Documentation
+
+The Sphinx documentation site lives in [`docs/`](docs/index.rst) and uses the Shibuya theme with a Braun-inspired stylesheet ([`docs/_static/braun.css`](docs/_static/braun.css)).
+
+### Build and view locally
+
+Install `graphviz` (`dot`) for local SVG diagram rendering, then sync the `docs` dependency group and build the HTML site:
+
+```bash
+# Sync Python environment with Sphinx and Shibuya
+uv sync --frozen --group docs
+
+# Build HTML locally (warnings fail the build)
+uv run --group docs sphinx-build -b html -W --keep-going docs docs/_build/html
+
+# Serve locally in a browser
+python3 -m http.server -d docs/_build/html 8000
+```
+
+Open `http://localhost:8000` or open `docs/_build/html/index.html` directly.
+
+### Keep documentation in sync with the code
+
+- **Auto-derived on every build.** [`docs/_ext/source_index.py`](docs/_ext/source_index.py) regenerates `docs/_generated/*.rst` at Sphinx startup from Python ASTs and signatures in `agent/`, `compiler/`, and `verification/` (`tests/` is excluded), from `COMB_CELL_TYPES` and `DFF_CELL_TYPES` in `compiler/cell_registry.py`, and from `lean/lakefile.toml`, `lean/TheoremV.lean`, and `lean/TheoremV/**/*.lean`. Adding or renaming modules, cells, or Lean proofs updates the tables and API pages on the next build.
+- **Manual updates for architecture changes.** Update the Graphviz diagrams and notes in [`docs/architecture/`](docs/architecture/index.rst) or [`docs/lean/index.rst`](docs/lean/index.rst) when pipeline stages, dataflow, known divergences from `paper.pdf`, or code guards change.
+- **Automated verification.** Run the sync test and strict build locally. [`.github/workflows/docs.yml`](.github/workflows/docs.yml) runs the same checks whenever files under `docs/` change:
+
+```bash
+uv run --group docs pytest -v tests/test_docs_index.py
+uv run --group docs sphinx-build -b html -W --keep-going docs docs/_build/html
+```
+
 ## Key files
 
 - [AGENTS.md](AGENTS.md) lists policy rules, the verification contract, and divergences from `paper.pdf`.
+- [docs/index.rst](docs/index.rst) is the Sphinx documentation entrypoint (API reference, Lean index, and architecture diagrams).
 - [reproduction-plan.md](reproduction-plan.md) describes architecture, milestones, and the execution contract.
 - [validation_report.md](benchmarks/phase1/validation_report.md) records Phase 0 and Phase 1 exit-gate results.
 - [verification_report.md](benchmarks/phase2/verification_report.md) records Phase 2 verification and baseline results. Re-run `scripts/verify_phase2.py` with `lake` on `PATH` after updating `sby` depth to `13` to refresh non-vacuous BMC timings and write `benchmarks/phase2/repaired/shift_add_mul_buggy.v`.

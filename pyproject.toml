@@ -9,6 +9,12 @@ dependencies = [
     "pytest>=8.0",
 ]
 
+[dependency-groups]
+docs = [
+    "sphinx>=8.0",
+    "shibuya>=2025.0",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["verification", "tests"]
 pythonpath = ["."]
