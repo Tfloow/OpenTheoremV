@@ -6,8 +6,8 @@ All helpers are marked `@[inline, simp]` / `abbrev` so `bv_decide`, `simp`,
 and native Lean `#eval` / compiled differential simulation all work seamlessly.
 
 Divergence from `paper.pdf` (tracked in `AGENTS.md`):
-- Uses Lean `v4.29.0` core (`BitVec` + `bv_decide`) in Phases 0-1; cached Mathlib is deferred
-  to Phases 2-3 to keep incremental builds fast.
+- Uses Lean `v4.29.0` core (`BitVec` + `bv_decide`) in Phases 0 to 2; cached Mathlib is deferred
+  to Phase 3 to keep incremental builds fast.
 -/
 
 namespace TheoremV.RTL
