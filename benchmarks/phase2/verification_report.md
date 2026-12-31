@@ -2,7 +2,7 @@
 
 - **Overall Status**: `PASS`
 - **Backend**: `scripted` (deterministic CI backend reports `0` LLM tokens)
-- **Total Wall-Clock Time**: `317.074s`
+- **Total Wall-Clock Time**: `239.853s`
 - **Phase 2 Proofs**: `12` theorems, `226` LoC (0 `sorry`/`admit`/custom axioms)
 - **Full-Repo Lean Proof Audit**: `PASS` (`15` theorems including Phase 0 `SmokeTest.lean`, `249` LoC, `0` `sorry`/`admit`/custom axioms)
 
@@ -10,10 +10,10 @@
 
 | Task | Top | Status | IR Chain | Soundness Cycles | Reused Proofs | Proof LoC / Thms | Lean Build (s) | Wall (s) | Tokens |
 | :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
-| `shift_add_mul_verilog` | `shift_add_mul` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 50 / 3 | 1.097 | 30.26 | 0 |
-| `restoring_div_sv` | `restoring_div` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 76 / 3 | 1.118 | 14.855 | 0 |
-| `shift_add_mul_vhdl` | `shift_add_mul_vhdl` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 50 / 3 | 1.242 | 25.147 | 0 |
-| `shift_add_mul_buggy_repair` | `shift_add_mul_buggy` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 1 | 50 / 3 | 17.204 | 67.271 | 0 |
+| `shift_add_mul_verilog` | `shift_add_mul` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 50 / 3 | 1.121 | 12.929 | 0 |
+| `restoring_div_sv` | `restoring_div` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 76 / 3 | 1.139 | 13.007 | 0 |
+| `shift_add_mul_vhdl` | `shift_add_mul_vhdl` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 50 / 3 | 1.145 | 6.24 | 0 |
+| `shift_add_mul_buggy_repair` | `shift_add_mul_buggy` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 1 | 50 / 3 | 17.782 | 43.602 | 0 |
 
 ## Stage 3 Closed-Loop Bug Confirmation & Repair
 
@@ -25,13 +25,13 @@
 
 | Benchmark | Engine | Depth | Status | Time (s) |
 | :--- | :--- | ---: | :--- | ---: |
-| `shift_add_mul` | `smtbmc z3` | 13 | `TIMEOUT` | 30.039 |
-| `restoring_div` | `smtbmc z3` | 13 | `PASS` | 1.91 |
-| `shift_add_mul_vhdl` | `smtbmc z3` | 13 | `TIMEOUT` | 30.098 |
+| `shift_add_mul` | `smtbmc z3` | 13 | `TIMEOUT` | 30.031 |
+| `restoring_div` | `smtbmc z3` | 13 | `PASS` | 1.894 |
+| `shift_add_mul_vhdl` | `smtbmc z3` | 13 | `TIMEOUT` | 30.067 |
 
 ### Direct Proving Without Speculated IR (Ablation)
 
 | Task | Passed | Proof LoC / Thms | Lean Build (s) | Wall (s) |
 | :--- | :--- | :--- | ---: | ---: |
-| `shift_add_mul_verilog_no_ir` | `True` | 33 / 2 | 0.835 | 24.667 |
-| `restoring_div_sv_no_ir` | `True` | 59 / 2 | 0.819 | 14.473 |
+| `shift_add_mul_verilog_no_ir` | `True` | 33 / 2 | 0.818 | 11.583 |
+| `restoring_div_sv_no_ir` | `True` | 59 / 2 | 0.818 | 11.57 |

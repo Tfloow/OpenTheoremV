@@ -1,7 +1,9 @@
 {
   "all_passed": true,
   "backend": "scripted",
-  "total_wall_clock_s": 317.074,
+  "git_sha": "8c97fd80",
+  "git_dirty": false,
+  "total_wall_clock_s": 239.853,
   "tasks": [
     {
       "task_id": "shift_add_mul_verilog",
@@ -19,23 +21,27 @@
           "module": "TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1",
           "theorem": "duv_eq_ir1",
           "status": "proved",
-          "build_s": 0.157,
-          "reused": false
+          "build_s": 0.162,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         },
         {
           "edge": "IR1_eq_REF",
           "module": "TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF",
           "theorem": "ir1_eq_ref",
           "status": "proved",
-          "build_s": 0.158,
-          "reused": false
+          "build_s": 0.156,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         }
       ],
       "repair_events": [],
       "audit_report": {
         "passed": true,
         "module": "TheoremV.Proofs.ShiftAddMul.EndToEnd",
-        "lake_build_s": 0.156,
+        "lake_build_s": 0.164,
         "proof_loc": 50,
         "theorem_count": 3,
         "audited_theorems": {
@@ -54,8 +60,8 @@
       },
       "metrics": {
         "proof_status": "PROVED",
-        "active_wall_clock_s": 30.26,
-        "lean_build_s": 1.097,
+        "active_wall_clock_s": 12.929,
+        "lean_build_s": 1.121,
         "translator_validation_cycles": 10000,
         "translator_mismatches": 0,
         "proof_loc": 50,
@@ -87,23 +93,27 @@
           "module": "TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1",
           "theorem": "duv_eq_ir1",
           "status": "proved",
-          "build_s": 0.163,
-          "reused": false
+          "build_s": 0.161,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         },
         {
           "edge": "IR1_eq_REF",
           "module": "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF",
           "theorem": "ir1_eq_ref",
           "status": "proved",
-          "build_s": 0.161,
-          "reused": false
+          "build_s": 0.162,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         }
       ],
       "repair_events": [],
       "audit_report": {
         "passed": true,
         "module": "TheoremV.Proofs.RestoringDiv.EndToEnd",
-        "lake_build_s": 0.158,
+        "lake_build_s": 0.16,
         "proof_loc": 76,
         "theorem_count": 3,
         "audited_theorems": {
@@ -125,8 +135,8 @@
       },
       "metrics": {
         "proof_status": "PROVED",
-        "active_wall_clock_s": 14.855,
-        "lean_build_s": 1.118,
+        "active_wall_clock_s": 13.007,
+        "lean_build_s": 1.139,
         "translator_validation_cycles": 10000,
         "translator_mismatches": 0,
         "proof_loc": 76,
@@ -158,23 +168,27 @@
           "module": "TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1",
           "theorem": "duv_eq_ir1",
           "status": "proved",
-          "build_s": 0.152,
-          "reused": false
+          "build_s": 0.159,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         },
         {
           "edge": "IR1_eq_REF",
           "module": "TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF",
           "theorem": "ir1_eq_ref",
           "status": "proved",
-          "build_s": 0.152,
-          "reused": false
+          "build_s": 0.158,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         }
       ],
       "repair_events": [],
       "audit_report": {
         "passed": true,
         "module": "TheoremV.Proofs.ShiftAddMulVhdl.EndToEnd",
-        "lake_build_s": 0.23,
+        "lake_build_s": 0.165,
         "proof_loc": 50,
         "theorem_count": 3,
         "audited_theorems": {
@@ -193,8 +207,8 @@
       },
       "metrics": {
         "proof_status": "PROVED",
-        "active_wall_clock_s": 25.147,
-        "lean_build_s": 1.242,
+        "active_wall_clock_s": 6.24,
+        "lean_build_s": 1.145,
         "translator_validation_cycles": 10000,
         "translator_mismatches": 0,
         "proof_loc": 50,
@@ -226,8 +240,10 @@
           "module": "TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1",
           "theorem": "duv_eq_ir1",
           "status": "proved",
-          "build_s": 11.275,
-          "reused": false
+          "build_s": 12.203,
+          "reused": false,
+          "attempts": 1,
+          "error_message": ""
         },
         {
           "edge": "IR1_eq_REF",
@@ -235,7 +251,9 @@
           "theorem": "ir1_eq_ref",
           "status": "proved",
           "build_s": 0.0,
-          "reused": true
+          "reused": true,
+          "attempts": 0,
+          "error_message": ""
         }
       ],
       "repair_events": [
@@ -255,7 +273,7 @@
             "ref_outputs": {
               "product": 38406
             },
-            "elapsed_s": 7.407,
+            "elapsed_s": 6.121,
             "repro_script": "# Minimal confirmed bug reproducer for shift_add_mul_buggy (\"shift_add_mul_buggy.v\")\n# Trigger inputs : {'a': 173, 'b': 222}\n# RTL outputs    : {'product': 38407}\n# Native REF out : {'product': 38406}\n",
             "error": null
           },
@@ -274,7 +292,7 @@
       "audit_report": {
         "passed": true,
         "module": "TheoremV.Proofs.ShiftAddMulBuggy.EndToEnd",
-        "lake_build_s": 0.152,
+        "lake_build_s": 0.156,
         "proof_loc": 50,
         "theorem_count": 3,
         "audited_theorems": {
@@ -293,8 +311,8 @@
       },
       "metrics": {
         "proof_status": "PROVED",
-        "active_wall_clock_s": 67.271,
-        "lean_build_s": 17.204,
+        "active_wall_clock_s": 43.602,
+        "lean_build_s": 17.782,
         "translator_validation_cycles": 10000,
         "translator_mismatches": 0,
         "proof_loc": 50,
@@ -316,7 +334,7 @@
       "name": "shift_add_mul",
       "status": "TIMEOUT",
       "depth": 13,
-      "elapsed_s": 30.039,
+      "elapsed_s": 30.031,
       "engine": "smtbmc z3",
       "detail": "Exceeded 30.0s timeout"
     },
@@ -324,15 +342,15 @@
       "name": "restoring_div",
       "status": "PASS",
       "depth": 13,
-      "elapsed_s": 1.91,
+      "elapsed_s": 1.894,
       "engine": "smtbmc z3",
-      "detail": "SBY 23:27:00 [restoring_div] engine_0: ##   0:00:01  Status: passed\nSBY 23:27:00 [restoring_div] engine_0: finished (returncode=0)\nSBY 23:27:00 [restoring_div] engine_0: Status returned by engine: pass\nSBY 23:27:00 [restoring_div] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:27:00 [restoring_div] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:27:00 [restoring_div] summary: engine_0 (smtbmc z3) returned pass\nSBY 23:27:00 [restoring_div] summary: engine_0 did not produce any traces\nSBY 23:27:00 [restoring_div] DONE (PASS, rc=0)"
+      "detail": "SBY 18:23:43 [restoring_div] engine_0: ##   0:00:01  Status: passed\nSBY 18:23:43 [restoring_div] engine_0: finished (returncode=0)\nSBY 18:23:43 [restoring_div] engine_0: Status returned by engine: pass\nSBY 18:23:43 [restoring_div] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 18:23:43 [restoring_div] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 18:23:43 [restoring_div] summary: engine_0 (smtbmc z3) returned pass\nSBY 18:23:43 [restoring_div] summary: engine_0 did not produce any traces\nSBY 18:23:43 [restoring_div] DONE (PASS, rc=0)"
     },
     {
       "name": "shift_add_mul_vhdl",
       "status": "TIMEOUT",
       "depth": 13,
-      "elapsed_s": 30.098,
+      "elapsed_s": 30.067,
       "engine": "smtbmc z3",
       "detail": "Exceeded 30.0s timeout"
     }
@@ -342,8 +360,8 @@
       "task_id": "shift_add_mul_verilog_no_ir",
       "top": "shift_add_mul",
       "passed": true,
-      "active_wall_clock_s": 24.667,
-      "lean_build_s": 0.835,
+      "active_wall_clock_s": 11.583,
+      "lean_build_s": 0.818,
       "proof_loc": 33,
       "theorem_count": 2
     },
@@ -351,8 +369,8 @@
       "task_id": "restoring_div_sv_no_ir",
       "top": "restoring_div",
       "passed": true,
-      "active_wall_clock_s": 14.473,
-      "lean_build_s": 0.819,
+      "active_wall_clock_s": 11.57,
+      "lean_build_s": 0.818,
       "proof_loc": 59,
       "theorem_count": 2
     }
@@ -361,7 +379,7 @@
     "passed": true,
     "returncode": 0,
     "audit_returncode": 0,
-    "lake_build_s": 2.025,
+    "lake_build_s": 2.08,
     "build_time_gate_s": 60.0,
     "proof_files": [
       {
@@ -369,7 +387,7 @@
         "module": "TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.151,
+        "lake_build_s": 0.158,
         "proof_loc": 15,
         "theorem_count": 1,
         "audited_count": 1,
@@ -380,7 +398,7 @@
         "module": "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.15,
+        "lake_build_s": 0.162,
         "proof_loc": 45,
         "theorem_count": 1,
         "audited_count": 1,
@@ -391,7 +409,7 @@
         "module": "TheoremV.Proofs.RestoringDiv.EndToEnd",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.152,
+        "lake_build_s": 0.157,
         "proof_loc": 16,
         "theorem_count": 1,
         "audited_count": 1,
@@ -402,7 +420,7 @@
         "module": "TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.151,
+        "lake_build_s": 0.162,
         "proof_loc": 15,
         "theorem_count": 1,
         "audited_count": 1,
@@ -413,7 +431,7 @@
         "module": "TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.154,
+        "lake_build_s": 0.164,
         "proof_loc": 19,
         "theorem_count": 1,
         "audited_count": 1,
@@ -424,7 +442,7 @@
         "module": "TheoremV.Proofs.ShiftAddMul.EndToEnd",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.151,
+        "lake_build_s": 0.154,
         "proof_loc": 16,
         "theorem_count": 1,
         "audited_count": 1,
@@ -435,7 +453,7 @@
         "module": "TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.149,
+        "lake_build_s": 0.154,
         "proof_loc": 15,
         "theorem_count": 1,
         "audited_count": 1,
@@ -446,7 +464,7 @@
         "module": "TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.163,
+        "lake_build_s": 0.157,
         "proof_loc": 19,
         "theorem_count": 1,
         "audited_count": 1,
@@ -457,7 +475,7 @@
         "module": "TheoremV.Proofs.ShiftAddMulBuggy.EndToEnd",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.16,
+        "lake_build_s": 0.174,
         "proof_loc": 16,
         "theorem_count": 1,
         "audited_count": 1,
@@ -468,7 +486,7 @@
         "module": "TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.168,
+        "lake_build_s": 0.153,
         "proof_loc": 15,
         "theorem_count": 1,
         "audited_count": 1,
@@ -479,7 +497,7 @@
         "module": "TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.164,
+        "lake_build_s": 0.161,
         "proof_loc": 19,
         "theorem_count": 1,
         "audited_count": 1,
@@ -490,7 +508,7 @@
         "module": "TheoremV.Proofs.ShiftAddMulVhdl.EndToEnd",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.154,
+        "lake_build_s": 0.168,
         "proof_loc": 16,
         "theorem_count": 1,
         "audited_count": 1,
@@ -501,7 +519,7 @@
         "module": "TheoremV.SmokeTest",
         "build_returncode": 0,
         "audit_returncode": 0,
-        "lake_build_s": 0.158,
+        "lake_build_s": 0.156,
         "proof_loc": 23,
         "theorem_count": 3,
         "audited_count": 3,
