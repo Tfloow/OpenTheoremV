@@ -5,9 +5,23 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "agent/**"
+      - "compiler/**"
+      - "verification/**"
+      - "lean/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "docs/**"
+      - "agent/**"
+      - "compiler/**"
+      - "verification/**"
+      - "lean/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/docs.yml"
 
 jobs:
   build-docs:
