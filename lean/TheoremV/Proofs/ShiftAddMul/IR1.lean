@@ -3,22 +3,21 @@ import TheoremV.Ref.ShiftAddMul
 /-!
 # Speculated IR1 for `shift_add_mul`
 
-Word-level 16-bit `BitVec` multiplication IR bridging the 8-cycle shift-and-add
-RTL FSM (`TheoremV.Proofs.ShiftAddMul.DuvWrapper.eval`) and the `Nat`-level
-golden reference (`TheoremV.Ref.ShiftAddMul.eval`).
+Word-level `BitVec 16` multiplication bridging:
+- DUV (`TheoremV.Proofs.ShiftAddMul.DuvWrapper.eval`): cycle-accurate 8-step shift-and-add FSM
+- REF (`TheoremV.Ref.ShiftAddMul.eval`): `Nat`-level unsigned multiplication (`BitVec.ofNat 16 (a.toNat * b.toNat)`)
 
-- **DUV -> IR1**: Pure `BitVec` equivalence between the unrolled 8-cycle
-  shift-and-add FSM datapath and `(inp.a.zeroExtend 16) * (inp.b.zeroExtend 16)`,
-  decidable directly by `bv_decide` after unfolding the RTL step definitions.
-- **IR1 -> REF**: Direct `BitVec 16` multiplication to `Nat` multiplication
-  correspondence (`BitVec.ofNat 16 (inp.a.toNat * inp.b.toNat)`), provable via
-  `BitVec.eq_of_toNat_eq`, `BitVec.toNat_mul`, and `BitVec.toNat_zeroExtend`.
+Separating the proof at this boundary lets:
+- `DUV = IR1` discharge purely in the `BitVec` domain (e.g., via `simp` + `bv_decide`), and
+- `IR1 = REF` discharge purely by `BitVec.toNat` arithmetic (`BitVec.toNat_mul`, `BitVec.toNat_setWidth`).
 -/
 
 namespace TheoremV.Proofs.ShiftAddMul.IR1
 
 @[inline, simp]
 def eval (inp : TheoremV.Ref.ShiftAddMul.Input) : TheoremV.Ref.ShiftAddMul.Output :=
-  { product := (inp.a.zeroExtend 16) * (inp.b.zeroExtend 16) }
+  let a16 : BitVec 16 := inp.a.zeroExtend 16
+  let b16 : BitVec 16 := inp.b.zeroExtend 16
+  { product := a16 * b16 }
 
 end TheoremV.Proofs.ShiftAddMul.IR1

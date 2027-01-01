@@ -3,22 +3,21 @@ import TheoremV.Ref.ShiftAddMul
 /-!
 # Speculated IR1 for `shift_add_mul_buggy`
 
-Word-level 16-bit `BitVec` multiplication IR bridging the 8-cycle shift-and-add
-RTL FSM (`TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval`) and the `Nat`-level
-golden reference (`TheoremV.Ref.ShiftAddMul.eval`).
+Word-level `BitVec 16` unsigned multiplication bridging:
+- DUV (`TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval`): cycle-accurate 8-step shift-and-add FSM
+- REF (`TheoremV.Ref.ShiftAddMul.eval`): `Nat`-level unsigned multiplication (`BitVec.ofNat 16 (a.toNat * b.toNat)`)
 
-- **DUV -> IR1**: Pure `BitVec` equivalence obligation between the unrolled
-  8-cycle shift-and-add RTL datapath and `(inp.a.zeroExtend 16) * (inp.b.zeroExtend 16)`,
-  decidable directly by `bv_decide` (which either proves equivalence or returns
-  a concrete counterexample exposing any RTL bug).
-- **IR1 -> REF**: Direct correspondence between 16-bit zero-extended `BitVec`
-  multiplication and `BitVec.ofNat 16 (inp.a.toNat * inp.b.toNat)`.
+Separating the proof at this `BitVec 16` word-level boundary lets:
+- `DUV = IR1` stay purely in the `BitVec` domain (enabling loop-invariant reasoning or `bv_decide` to prove equivalence or pinpoint RTL defects), and
+- `IR1 = REF` discharge immediately by `BitVec` / `Nat` arithmetic (`rfl`).
 -/
 
 namespace TheoremV.Proofs.ShiftAddMulBuggy.IR1
 
 @[inline, simp]
 def eval (inp : TheoremV.Ref.ShiftAddMul.Input) : TheoremV.Ref.ShiftAddMul.Output :=
-  { product := (inp.a.zeroExtend 16) * (inp.b.zeroExtend 16) }
+  let a16 : BitVec 16 := inp.a.zeroExtend 16
+  let b16 : BitVec 16 := inp.b.zeroExtend 16
+  { product := a16 * b16 }
 
 end TheoremV.Proofs.ShiftAddMulBuggy.IR1

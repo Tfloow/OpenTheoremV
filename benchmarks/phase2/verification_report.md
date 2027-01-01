@@ -1,19 +1,19 @@
 # Phase 2 Verification Report (Speculated IR Prover & Closed-Loop Repair)
 
 - **Overall Status**: `PASS`
-- **Backend**: `scripted` (deterministic CI backend reports `0` LLM tokens)
-- **Total Wall-Clock Time**: `239.853s`
-- **Phase 2 Proofs**: `12` theorems, `226` LoC (0 `sorry`/`admit`/custom axioms)
-- **Full-Repo Lean Proof Audit**: `PASS` (`15` theorems including Phase 0 `SmokeTest.lean`, `249` LoC, `0` `sorry`/`admit`/custom axioms)
+- **Backend**: `agy-cli` (total LLM tokens: `1149618`)
+- **Total Wall-Clock Time**: `1803.172s`
+- **Phase 2 Proofs**: `37` theorems, `1119` LoC (0 `sorry`/`admit`/custom axioms)
+- **Full-Repo Lean Proof Audit**: `PASS` (`40` theorems including Phase 0 `SmokeTest.lean`, `1142` LoC, `0` `sorry`/`admit`/custom axioms)
 
 ## Controlled Benchmarks (Speculated IR Prover)
 
 | Task | Top | Status | IR Chain | Soundness Cycles | Reused Proofs | Proof LoC / Thms | Lean Build (s) | Wall (s) | Tokens |
 | :--- | :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
-| `shift_add_mul_verilog` | `shift_add_mul` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 50 / 3 | 1.121 | 12.929 | 0 |
-| `restoring_div_sv` | `restoring_div` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 76 / 3 | 1.139 | 13.007 | 0 |
-| `shift_add_mul_vhdl` | `shift_add_mul_vhdl` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 50 / 3 | 1.145 | 6.24 | 0 |
-| `shift_add_mul_buggy_repair` | `shift_add_mul_buggy` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 1 | 50 / 3 | 17.782 | 43.602 | 0 |
+| `shift_add_mul_verilog` | `shift_add_mul` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 190 / 5 | 3.726 | 303.654 | 226139 |
+| `restoring_div_sv` | `restoring_div` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 464 / 15 | 6.431 | 496.925 | 389219 |
+| `shift_add_mul_vhdl` | `shift_add_mul_vhdl` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 0 | 221 / 8 | 3.274 | 238.73 | 198355 |
+| `shift_add_mul_buggy_repair` | `shift_add_mul_buggy` | `PROVED` | `DUV ≡ IR1 ≡ REF` | 10000 (0 mis) | 1 | 244 / 9 | 10.633 | 644.879 | 335905 |
 
 ## Stage 3 Closed-Loop Bug Confirmation & Repair
 
@@ -25,13 +25,13 @@
 
 | Benchmark | Engine | Depth | Status | Time (s) |
 | :--- | :--- | ---: | :--- | ---: |
-| `shift_add_mul` | `smtbmc z3` | 13 | `TIMEOUT` | 30.031 |
-| `restoring_div` | `smtbmc z3` | 13 | `PASS` | 1.894 |
-| `shift_add_mul_vhdl` | `smtbmc z3` | 13 | `TIMEOUT` | 30.067 |
+| `shift_add_mul` | `smtbmc z3` | 13 | `TIMEOUT` | 30.044 |
+| `restoring_div` | `smtbmc z3` | 13 | `PASS` | 1.845 |
+| `shift_add_mul_vhdl` | `smtbmc z3` | 13 | `TIMEOUT` | 30.113 |
 
 ### Direct Proving Without Speculated IR (Ablation)
 
 | Task | Passed | Proof LoC / Thms | Lean Build (s) | Wall (s) |
 | :--- | :--- | :--- | ---: | ---: |
-| `shift_add_mul_verilog_no_ir` | `True` | 33 / 2 | 0.818 | 11.583 |
-| `restoring_div_sv_no_ir` | `True` | 59 / 2 | 0.818 | 11.57 |
+| `shift_add_mul_verilog_no_ir` | `True` | 33 / 2 | 19.089 | 29.57 |
+| `restoring_div_sv_no_ir` | `True` | 59 / 2 | 5.476 | 15.34 |

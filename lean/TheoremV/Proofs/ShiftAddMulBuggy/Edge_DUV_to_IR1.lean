@@ -2,184 +2,229 @@ import TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper
 import TheoremV.Proofs.ShiftAddMulBuggy.IR1
 
 /-!
-# Proof Edge: `DUV -> IR1` for `shift_add_mul_buggy`
+# Edge Proof: `DUV = IR1` for `shift_add_mul_buggy`
 
-Proves bit-exact functional equivalence between the unrolled 8-cycle
-shift-and-add RTL FSM (`TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval`)
-and word-level 16-bit `BitVec` multiplication
-(`TheoremV.Proofs.ShiftAddMulBuggy.IR1.eval`).
+Proves functional equivalence between the cycle-accurate compiled RTL FSM
+(`TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval`) and the word-level
+`BitVec 16` multiplication model (`TheoremV.Proofs.ShiftAddMulBuggy.IR1.eval`).
 -/
 
 namespace TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1
 
-open TheoremV.Generated.Shift_add_mul_buggy
+open TheoremV.Generated.Shift_add_mul_buggy.Shift_add_mul_buggy
 open TheoremV.RTL
 
-private theorem yosysMux_ofBool {w : Nat} (a b : BitVec w) (c : Bool) :
-    yosysMux a b (ofBool 1 c) = if c then b else a := by
-  cases c <;> simp [yosysMux, ofBool]
+private def runInput (a b : BitVec 8) : Input :=
+  { a := a, b := b, rst := 0#1, start := 0#1 }
 
-private theorem step_active (done : BitVec 1) (count : BitVec 4)
-    (acc mcand : BitVec 16) (mplier a b : BitVec 8) :
-    Shift_add_mul_buggy.step
-      { procdff_71 := done, procdff_72 := 1#1, procdff_73 := count,
-        procdff_74 := acc, procdff_75 := mcand, procdff_76 := mplier }
-      { a := a, b := b, rst := 0#1, start := 0#1 } =
-    { procdff_71 := if count == 1#4 then 1#1 else done,
-      procdff_72 := if count == 1#4 then 0#1 else 1#1,
-      procdff_73 := if count == 1#4 then 0#4 else count - 1#4,
-      procdff_74 := if mplier.extractLsb' 0 1 == 1#1 then acc + mcand else acc,
+private theorem step_busy (done : BitVec 1) (cnt : BitVec 4)
+    (prod mcand : BitVec 16) (mplier : BitVec 8) (a b : BitVec 8) :
+    step { procdff_71 := done, procdff_72 := 1#1, procdff_73 := cnt,
+           procdff_74 := prod, procdff_75 := mcand, procdff_76 := mplier }
+         (runInput a b) =
+    { procdff_71 := if cnt == 1#4 then 1#1 else done,
+      procdff_72 := if cnt == 1#4 then 0#1 else 1#1,
+      procdff_73 := if cnt == 1#4 then 0#4 else cnt - 1#4,
+      procdff_74 := if mplier.extractLsb' 0 1 == 1#1 then prod + mcand else prod,
       procdff_75 := mcand.extractLsb' 0 15 ++ 0#1,
       procdff_76 := 0#1 ++ mplier.extractLsb' 1 7 } := by
-  unfold Shift_add_mul_buggy.step
-  simp only [yosysEq, yosysAdd, yosysSub, ext, slice, Bool.false_eq_true, ↓reduceIte,
-    Bool.and_self, yosysMux_ofBool]
-  have h4 : max 4 4 = 4 := rfl
-  rw [h4]
-  simp only [BitVec.setWidth_eq]
-  cases heq : (count == 1#4) <;>
-    cases hm : (mplier.extractLsb' 0 1 == 1#1) <;>
-    simp [yosysMux, hm]
+  simp only [step, runInput, yosysMux, yosysAdd, yosysSub, yosysEq, ext, ofBool, slice]
+  have hmax : ∀ x : BitVec 4, (BitVec.setWidth (max 4 4) x == 1#(max 4 4)) = (x == 1#4) := by
+    intro x
+    rfl
+  by_cases h : cnt == 1#4
+  · have h' : (BitVec.setWidth (max 4 4) cnt == 1#(max 4 4)) = true := by rw [hmax]; exact h
+    simp [h, h']
+  · have hfalse : (cnt == 1#4) = false := Bool.eq_false_iff.mpr h
+    have h' : (BitVec.setWidth (max 4 4) cnt == 1#(max 4 4)) = false := by rw [hmax]; exact hfalse
+    have hne : ¬(BitVec.setWidth (max 4 4) cnt = 1#(max 4 4)) := by
+      intro heq
+      have := congrArg (· == 1#(max 4 4)) heq
+      simp [h'] at this
+    simp [hfalse, hne]
 
-private theorem lsb_eq_one_toNat (x : BitVec 8) :
-    (if x.extractLsb' 0 1 == 1#1 then 1 else 0) = x.toNat % 2 := by
-  have h : (x.extractLsb' 0 1).toNat = x.toNat % 2 := by
-    simp [BitVec.extractLsb']
-  have hlt : x.toNat % 2 < 2 := by omega
-  by_cases h1 : x.extractLsb' 0 1 == 1#1
-  · have hx : (x.extractLsb' 0 1).toNat = 1 := by
-      rw [eq_of_beq h1]; decide
-    simp [h1, ← h, hx]
-  · have hx : (x.extractLsb' 0 1).toNat ≠ 1 := by
-      intro he; apply h1; apply beq_iff_eq.mpr
-      exact BitVec.eq_of_toNat_eq (by simpa using he)
-    simp [h1]; omega
+private theorem shift_left_step (x : BitVec 16) :
+    (x.extractLsb' 0 15 ++ 0#1) = x <<< 1 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_append, BitVec.getLsbD_extractLsb', BitVec.getLsbD_shiftLeft]
+  by_cases h0 : i = 0
+  · subst h0; simp
+  · have hlt : i - 1 < 15 := by omega
+    simp [h0, hlt, hi]
 
-private theorem shr1_toNat (x : BitVec 8) :
-    (0#1 ++ x.extractLsb' 1 7).toNat = x.toNat / 2 := by
-  rw [BitVec.toNat_append]
-  simp [BitVec.extractLsb', Nat.shiftRight_eq_div_pow]
-  have : x.toNat < 256 := x.isLt
-  omega
+private theorem shift_right_step (x : BitVec 8) :
+    (0#1 ++ x.extractLsb' 1 7) = x >>> 1 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_append, BitVec.getLsbD_extractLsb', BitVec.getLsbD_ushiftRight]
+  by_cases h7 : i < 7
+  · simp [h7]
+  · have hi7 : i = 7 := by omega
+    subst hi7
+    simp
 
-private theorem shl1_toNat (x : BitVec 16) :
-    (x.extractLsb' 0 15 ++ 0#1).toNat = (x.toNat * 2) % 65536 := by
-  rw [BitVec.toNat_append]
-  simp [BitVec.extractLsb', Nat.shiftLeft_eq]
-  omega
+private theorem bit0_eq_one_iff (x : BitVec 8) :
+    (x.extractLsb' 0 1 == 1#1) = x.getLsbD 0 := by
+  apply Bool.eq_iff_iff.mpr
+  rw [beq_iff_eq]
+  constructor
+  · intro h
+    have hb := congrArg (fun v => v.getLsbD 0) h
+    simpa [BitVec.getLsbD_extractLsb'] using hb
+  · intro h
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hi0 : i = 0 := by omega
+    subst hi0
+    simpa [BitVec.getLsbD_extractLsb'] using h
 
-private theorem add_cond_toNat (acc mcand : BitVec 16) (mplier : BitVec 8) :
-    (if mplier.extractLsb' 0 1 == 1#1 then acc + mcand else acc).toNat =
-      (acc.toNat + mcand.toNat * (mplier.toNat % 2)) % 65536 := by
-  have hbit := lsb_eq_one_toNat mplier
-  have hacc : acc.toNat < 65536 := acc.isLt
-  by_cases h1 : mplier.extractLsb' 0 1 == 1#1
-  · simp only [h1, ↓reduceIte] at hbit ⊢
-    rw [← hbit, Nat.mul_one, BitVec.toNat_add]
-  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at hbit ⊢
-    rw [← hbit, Nat.mul_zero, Nat.add_zero, Nat.mod_eq_of_lt hacc]
+private def partialProd (a : BitVec 16) (b : BitVec 8) (k : Nat) : BitVec 16 :=
+  match k with
+  | 0 => 0#16
+  | n + 1 =>
+    partialProd a b n + (if b.getLsbD n then a <<< n else 0#16)
 
-private theorem mul_bits_8 (x y : Nat) (hy : y < 256) :
-    x * (y % 2) +
-    x * 2 * (y / 2 % 2) +
-    x * 4 * (y / 4 % 2) +
-    x * 8 * (y / 8 % 2) +
-    x * 16 * (y / 16 % 2) +
-    x * 32 * (y / 32 % 2) +
-    x * 64 * (y / 64 % 2) +
-    x * 128 * (y / 128 % 2) = x * y := by
-  have hdecomp :
-      y =
-        y % 2 +
-        2 * (y / 2 % 2) +
-        4 * (y / 4 % 2) +
-        8 * (y / 8 % 2) +
-        16 * (y / 16 % 2) +
-        32 * (y / 32 % 2) +
-        64 * (y / 64 % 2) +
-        128 * (y / 128 % 2) := by omega
-  calc
-    x * (y % 2) +
-        x * 2 * (y / 2 % 2) +
-        x * 4 * (y / 4 % 2) +
-        x * 8 * (y / 8 % 2) +
-        x * 16 * (y / 16 % 2) +
-        x * 32 * (y / 32 % 2) +
-        x * 64 * (y / 64 % 2) +
-        x * 128 * (y / 128 % 2)
-      = x * (y % 2 +
-          2 * (y / 2 % 2) +
-          4 * (y / 4 % 2) +
-          8 * (y / 8 % 2) +
-          16 * (y / 16 % 2) +
-          32 * (y / 32 % 2) +
-          64 * (y / 64 % 2) +
-          128 * (y / 128 % 2)) := by
-            simp only [Nat.mul_add, Nat.mul_assoc]
-    _ = x * y := by rw [← hdecomp]
+private theorem nat_testBit_eq_div_mod (m n : Nat) :
+    m.testBit n = (m / 2 ^ n % 2 == 1) := by
+  simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  rw [Nat.and_comm, Nat.and_one_is_mod]
+  cases h : m / 2 ^ n % 2 with
+  | zero => decide
+  | succ k =>
+    have : k = 0 := by omega
+    subst this
+    decide
 
-theorem duv_eq_ir1 :
-    ∀ inp,
-      TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval inp =
-        TheoremV.Proofs.ShiftAddMulBuggy.IR1.eval inp := by
+private theorem partialProd_toNat_eq (a : BitVec 16) (b : BitVec 8) (k : Nat) :
+    (partialProd a b k).toNat = (a.toNat * (b.toNat % 2 ^ k)) % 2 ^ 16 := by
+  induction k with
+  | zero =>
+    simp [partialProd, Nat.mod_one]
+  | succ n ih =>
+    rw [partialProd, BitVec.toNat_add, ih]
+    have hbit : b.getLsbD n = (b.toNat / 2 ^ n % 2 == 1) := by
+      change b.toNat.testBit n = _
+      exact nat_testBit_eq_div_mod b.toNat n
+    have hmod : b.toNat % 2 ^ (n + 1) = b.toNat % 2 ^ n + 2 ^ n * (b.toNat / 2 ^ n % 2) := by
+      rw [Nat.pow_succ, Nat.mod_mul]
+    have hshl : (a <<< n).toNat = (a.toNat * 2 ^ n) % 2 ^ 16 := by
+      simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+    cases hb : b.getLsbD n with
+    | false =>
+      have hdiv0 : b.toNat / 2 ^ n % 2 = 0 := by
+        rw [hb] at hbit
+        have hlt : b.toNat / 2 ^ n % 2 < 2 := Nat.mod_lt _ (by omega)
+        cases h : b.toNat / 2 ^ n % 2 with
+        | zero => rfl
+        | succ m =>
+          have : m = 0 := by omega
+          subst this
+          simp [h] at hbit
+      simp [hmod, hdiv0]
+    | true =>
+      have hdiv1 : b.toNat / 2 ^ n % 2 = 1 := by
+        rw [hb] at hbit
+        simpa using hbit.symm
+      simp only [↓reduceIte, hshl, hmod, hdiv1, Nat.mul_one, Nat.mul_add]
+      rw [Nat.add_mod_mod, Nat.mod_add_mod]
+
+theorem duv_eq_ir1 : ∀ inp,
+    TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval inp =
+    TheoremV.Proofs.ShiftAddMulBuggy.IR1.eval inp := by
   intro inp
   cases inp with
   | mk a b =>
-    unfold DuvWrapper.eval IR1.eval
-    simp only [DuvWrapper.runSteps, Shift_add_mul_buggy.init, Shift_add_mul_buggy.outputs]
-    have h1 : Shift_add_mul_buggy.step {} { a := 0#8, b := 0#8, rst := 1#1, start := 0#1 } = {} := by
-      decide
-    rw [h1, h1]
-    have h2 :
-        Shift_add_mul_buggy.step {} { a := a, b := b, rst := 0#1, start := 1#1 } =
+    have hst1 :
+        step (step init { a := 0#8, b := 0#8, rst := 1#1, start := 0#1 })
+             { a := 0#8, b := 0#8, rst := 1#1, start := 0#1 } =
+        { procdff_71 := 0#1, procdff_72 := 0#1, procdff_73 := 0#4,
+          procdff_74 := 0#16, procdff_75 := 0#16, procdff_76 := 0#8 } := by
+      simp [step]
+    have hst2 :
+        step { procdff_71 := 0#1, procdff_72 := 0#1, procdff_73 := 0#4,
+               procdff_74 := 0#16, procdff_75 := 0#16, procdff_76 := 0#8 }
+             { a := a, b := b, rst := 0#1, start := 1#1 } =
         { procdff_71 := 0#1, procdff_72 := 1#1, procdff_73 := 8#4,
-          procdff_74 := 0#16, procdff_75 := 0#8 ++ a, procdff_76 := b } := by
-      unfold Shift_add_mul_buggy.step
-      simp [yosysMux]
-    rw [h2]
-    simp only [step_active,
-      show (8#4 == 1#4) = false by decide, show (8#4 : BitVec 4) - 1#4 = 7#4 by decide,
-      show (7#4 == 1#4) = false by decide, show (7#4 : BitVec 4) - 1#4 = 6#4 by decide,
-      show (6#4 == 1#4) = false by decide, show (6#4 : BitVec 4) - 1#4 = 5#4 by decide,
-      show (5#4 == 1#4) = false by decide, show (5#4 : BitVec 4) - 1#4 = 4#4 by decide,
-      show (4#4 == 1#4) = false by decide, show (4#4 : BitVec 4) - 1#4 = 3#4 by decide,
-      show (3#4 == 1#4) = false by decide, show (3#4 : BitVec 4) - 1#4 = 2#4 by decide,
-      show (2#4 == 1#4) = false by decide, show (2#4 : BitVec 4) - 1#4 = 1#4 by decide,
-      show (1#4 == 1#4) = true by decide,
-      Bool.false_eq_true, ↓reduceIte]
-    congr 1
-    apply BitVec.eq_of_toNat_eq
-    have ha_init : (0#8 ++ a).toNat = a.toNat := by
-      rw [BitVec.toNat_append]; simp
-    have hmul :
-        ((a.zeroExtend 16) * (b.zeroExtend 16)).toNat = (a.toNat * b.toNat) % 65536 := by
-      simp [BitVec.toNat_mul]
-    rw [hmul]
-    simp only [add_cond_toNat, shl1_toNat, shr1_toNat, ha_init]
-    have ha_lt : a.toNat < 256 := a.isLt
-    have hb_lt : b.toNat < 256 := b.isLt
-    have h0 : (0#16 : BitVec 16).toNat = 0 := rfl
-    rw [h0]
-    simp only [Nat.mod_add_mod, Nat.mod_mul_mod, Nat.zero_add, Nat.div_div_eq_div_mul]
-    have hm1 : a.toNat * 2 % 65536 = a.toNat * 2 := Nat.mod_eq_of_lt (by omega)
-    have hm2 : a.toNat * 2 * 2 % 65536 = a.toNat * 4 := by
-      rw [Nat.mul_assoc]; exact Nat.mod_eq_of_lt (by omega)
-    have hm3 : a.toNat * 2 * 2 * 2 % 65536 = a.toNat * 8 := by
-      rw [Nat.mul_assoc, Nat.mul_assoc]; exact Nat.mod_eq_of_lt (by omega)
-    have hm4 : a.toNat * 2 * 2 * 2 * 2 % 65536 = a.toNat * 16 := by
-      rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]; exact Nat.mod_eq_of_lt (by omega)
-    have hm5 : a.toNat * 2 * 2 * 2 * 2 * 2 % 65536 = a.toNat * 32 := by
-      rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]
-      exact Nat.mod_eq_of_lt (by omega)
-    have hm6 : a.toNat * 2 * 2 * 2 * 2 * 2 * 2 % 65536 = a.toNat * 64 := by
-      rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]
-      exact Nat.mod_eq_of_lt (by omega)
-    have hm7 : a.toNat * 2 * 2 * 2 * 2 * 2 * 2 * 2 % 65536 = a.toNat * 128 := by
-      rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc,
-        Nat.mul_assoc]
-      exact Nat.mod_eq_of_lt (by omega)
-    rw [hm1, hm2, hm3, hm4, hm5, hm6, hm7]
-    exact congrArg (· % 65536) (mul_bits_8 a.toNat b.toNat hb_lt)
+          procdff_74 := 0#16, procdff_75 := a.zeroExtend 16, procdff_76 := b } := by
+      simp [step]
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_append, BitVec.toNat_setWidth]
+      have ha := a.isLt
+      simp
+      omega
+    have hrun : ∀ n i, i + n ≤ 8 →
+        (TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.runSteps n
+          { procdff_71 := 0#1, procdff_72 := 1#1, procdff_73 := BitVec.ofNat 4 (8 - i),
+            procdff_74 := partialProd (a.zeroExtend 16) b i,
+            procdff_75 := (a.zeroExtend 16) <<< i,
+            procdff_76 := b >>> i }
+          (runInput a b)).procdff_74 = partialProd (a.zeroExtend 16) b (i + n) := by
+      intro n
+      induction n with
+      | zero =>
+        intro i _
+        simp [TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.runSteps]
+      | succ m ih =>
+        intro i hi
+        simp only [TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.runSteps]
+        rw [step_busy, shift_left_step, shift_right_step, bit0_eq_one_iff]
+        have hbit : (b >>> i).getLsbD 0 = b.getLsbD i := by
+          simp
+        have hprod :
+            (if (b >>> i).getLsbD 0 then partialProd (a.zeroExtend 16) b i + (a.zeroExtend 16) <<< i
+             else partialProd (a.zeroExtend 16) b i) =
+            partialProd (a.zeroExtend 16) b (i + 1) := by
+          rw [hbit, partialProd]
+          cases b.getLsbD i <;> simp
+        have hmcand : (a.zeroExtend 16) <<< i <<< 1 = (a.zeroExtend 16) <<< (i + 1) := by
+          apply BitVec.eq_of_toNat_eq
+          simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.pow_succ, Nat.mul_assoc]
+        have hmplier : b >>> i >>> 1 = b >>> (i + 1) := by
+          apply BitVec.eq_of_toNat_eq
+          simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.pow_succ, Nat.div_div_eq_div_mul]
+        rw [hprod, hmcand, hmplier]
+        by_cases hlast : BitVec.ofNat 4 (8 - i) == 1#4
+        · have hi7 : i = 7 := by
+            have h := eq_of_beq hlast
+            have hval := congrArg BitVec.toNat h
+            simp at hval
+            omega
+          have hm0 : m = 0 := by omega
+          subst hi7
+          subst hm0
+          simp [TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.runSteps]
+        · have hne7 : i ≠ 7 := by
+            intro heq
+            subst heq
+            exact hlast rfl
+          have hcnt : BitVec.ofNat 4 (8 - i) - 1#4 = BitVec.ofNat 4 (8 - (i + 1)) := by
+            apply BitVec.eq_of_toNat_eq
+            simp [BitVec.toNat_sub]
+            omega
+          simp only [hlast, Bool.false_eq_true, ↓reduceIte, hcnt]
+          have := ih (i + 1) (by omega)
+          have heq : i + 1 + m = i + (m + 1) := by omega
+          rwa [heq] at this
+    simp only [TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper.eval,
+               TheoremV.Proofs.ShiftAddMulBuggy.IR1.eval, outputs]
+    rw [hst1, hst2]
+    have hfin := hrun 8 0 (by omega)
+    simp only [Nat.sub_zero, partialProd, BitVec.shiftLeft_zero, BitVec.ushiftRight_zero] at hfin
+    rw [show (8#4 : BitVec 4) = BitVec.ofNat 4 8 from rfl]
+    rw [show ({ a := a, b := b, rst := 0#1, start := 0#1 } : Input) = runInput a b from rfl]
+    have hprod_eq : partialProd (a.zeroExtend 16) b 8 = a.zeroExtend 16 * b.zeroExtend 16 := by
+      apply BitVec.eq_of_toNat_eq
+      rw [partialProd_toNat_eq (a.zeroExtend 16) b 8]
+      have hb : b.toNat % 2 ^ 8 = b.toNat := Nat.mod_eq_of_lt b.isLt
+      rw [hb, BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+      have ha := a.isLt
+      have hb' := b.isLt
+      simp only [Nat.mod_eq_of_lt (show a.toNat < 2 ^ 16 by omega),
+                 Nat.mod_eq_of_lt (show b.toNat < 2 ^ 16 by omega)]
+    rw [hfin]
+    simp only [partialProd, BitVec.shiftLeft_zero] at hprod_eq
+    exact congrArg (fun p => ({ product := p } : TheoremV.Ref.ShiftAddMul.Output)) hprod_eq
 
 end TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1
 

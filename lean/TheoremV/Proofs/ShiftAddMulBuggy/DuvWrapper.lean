@@ -25,4 +25,4 @@ def eval (inp : TheoremV.Ref.ShiftAddMul.Input) : TheoremV.Ref.ShiftAddMul.Outpu
   { product := out.product }
 
 end TheoremV.Proofs.ShiftAddMulBuggy.DuvWrapper
--- duv_rtl_fingerprint: bfa51d3ee387aeeb
+-- duv_rtl_fingerprint: 8e287c8b624961ea
