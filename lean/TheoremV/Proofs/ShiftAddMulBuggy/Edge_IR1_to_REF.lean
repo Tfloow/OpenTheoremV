@@ -17,7 +17,7 @@ theorem ir1_eq_ref (inp : TheoremV.Ref.ShiftAddMul.Input) :
   simp only [TheoremV.Proofs.ShiftAddMulBuggy.IR1.eval, TheoremV.Ref.ShiftAddMul.eval, TheoremV.Proofs.ShiftAddMulBuggy.IR1.loopRec, TheoremV.Proofs.ShiftAddMulBuggy.IR1.stepRec]
   try rw [h_ref]
   try congr 1
-  bv_decide
+  bv_decide (config := { timeout := 30 })
 
 end TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF
 

@@ -214,3 +214,17 @@ def test_prove_edges_parallel_rejects_trivial_true_theorem_and_skips_cache(tmp_p
     assert seen_feedback[0] is None
     assert seen_feedback[1] is not None and "Theorem type check failed" in seen_feedback[1]
     assert "fp_type_check" not in proof_cache
+
+
+def test_is_allowed_axiom_accepts_private_bv_decide_dagger():
+    """Lean 4 appends `✝` (U+271D) when `#print axioms` prints transitive private `bv_decide` axioms."""
+    from verification.proof_audit import is_allowed_axiom
+
+    assert is_allowed_axiom(
+        "TheoremVPhase3.Proofs.FudianFadd.Edge_DUV_to_IR1.s2_far_result._native.bv_decide.ax_1_8\u271d"
+    )
+    assert is_allowed_axiom(
+        "TheoremV.Proofs.Foo.bar._native.bv_decide.ax_1_7\u271d"
+    )
+    assert not is_allowed_axiom("sorryAx")
+    assert not is_allowed_axiom("TheoremVPhase3.Fake.customAx\u271d")

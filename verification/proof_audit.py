@@ -22,7 +22,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 ALLOWED_STD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 LRAT_AXIOM_RE = re.compile(
-    r"^(?:TheoremV|TheoremVPhase3)\.[A-Za-z0-9_.']+\._native\.bv_decide\.ax_\d+_\d+$"
+    r"^(?:TheoremV|TheoremVPhase3)\.[A-Za-z0-9_.']+\._native\.bv_decide\.ax_\d+_\d+✝?$"
 )
 AXIOM_BLOCK_RE = re.compile(
     r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]",

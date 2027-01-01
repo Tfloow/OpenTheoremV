@@ -36,3 +36,5 @@ lean/TheoremV/Generated/
 docs/_build/
 docs/_generated/
 docs/api/_autosummary/
+
+*.tsv
