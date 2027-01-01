@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from agent.models import BugConfirmationResult, IRNode, ProofEdge, ProverResponse, VerificationTask
+from verification.proof_audit import format_theorem_binders
 
 logger = logging.getLogger(__name__)
 
@@ -614,10 +615,12 @@ def build_propose_ir_prompt(
     *,
     mention_check_tool: bool = False,
     forbid_canonical_writes: bool = False,
+    proofs_dir_hint: Optional[str] = None,
 ) -> str:
+    pdir = proofs_dir_hint or f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
     tool_hint = "Validate the Lean module with `check_lean_candidate` before answering.\n" if mention_check_tool else ""
     write_hint = (
-        "Do NOT create or modify files under `lean/TheoremV/Proofs/`. "
+        f"Do NOT create or modify files under `{pdir}`. "
         "If testing with Lean, use a scratch file in `/tmp` via `lake env lean` and return the complete module in your response.\n"
         if forbid_canonical_writes
         else ""
@@ -646,6 +649,7 @@ def build_revise_ir_prompt(
     *,
     mention_check_tool: bool = False,
     forbid_canonical_writes: bool = False,
+    proofs_dir_hint: str = "lean/TheoremV/Proofs/",
 ) -> str:
     tool_hint = (
         "Validate the revised Lean module with `check_lean_candidate` before answering.\n"
@@ -653,7 +657,7 @@ def build_revise_ir_prompt(
         else ""
     )
     write_hint = (
-        "Do NOT modify files under `lean/TheoremV/Proofs/`; return the complete revised module in your response.\n"
+        f"Do NOT modify files under `{proofs_dir_hint}`; return the complete revised module in your response.\n"
         if forbid_canonical_writes
         else ""
     )
@@ -675,10 +679,12 @@ def build_subdivide_edge_prompt(
     *,
     mention_check_tool: bool = False,
     forbid_canonical_writes: bool = False,
+    proofs_dir_hint: Optional[str] = None,
 ) -> str:
+    pdir = proofs_dir_hint or f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
     tool_hint = ", validated with `check_lean_candidate`" if mention_check_tool else ""
     write_hint = (
-        "Do NOT create or modify files under `lean/TheoremV/Proofs/`; return the complete module in your response.\n"
+        f"Do NOT create or modify files under `{pdir}`; return the complete module in your response.\n"
         if forbid_canonical_writes
         else ""
     )
@@ -701,6 +707,9 @@ def build_prove_edge_prompt(
     structured_json: bool = False,
     forbid_canonical_writes: bool = False,
     is_continuation: bool = False,
+    precondition_lean: Optional[str] = None,
+    ref_input_type: Optional[str] = None,
+    proofs_dir_hint: str = "lean/TheoremV/Proofs/",
 ) -> str:
     tool_hint = (
         "Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
@@ -708,7 +717,7 @@ def build_prove_edge_prompt(
         else ""
     )
     write_hint = (
-        "Do NOT create or modify any files under `lean/TheoremV/Proofs/`. "
+        f"Do NOT create or modify any files under `{proofs_dir_hint}`. "
         "If you test with Lean, write to a temporary file under `/tmp` and run `lake env lean`.\n"
         if forbid_canonical_writes
         else ""
@@ -745,9 +754,14 @@ def build_prove_edge_prompt(
             f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
         )
     )
+    if precondition_lean and precondition_lean.strip():
+        binders, _ = format_theorem_binders(ref_input_type or "_", precondition_lean)
+        thm_sig = f"theorem `{edge.theorem_name} {binders} : {lhs.qualified_fn} inp = {rhs.qualified_fn} inp`"
+    else:
+        thm_sig = f"theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp`"
     return (
         f"Write a complete Lean 4 proof module `{edge.lean_module}`.\n"
-        f"Wrap theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
+        f"Wrap {thm_sig} "
         f"inside `namespace {edge.lean_module}` ... `end {edge.lean_module}`, with zero sorry/admit/custom axioms, "
         f"and end the file (after `end {edge.lean_module}`) with `#print axioms {edge.lean_module}.{edge.theorem_name}`.\n"
         f"{tool_hint}"

@@ -473,6 +473,7 @@ async def _prove_single_edge(
                         lhs_qualified_fn=lhs.qualified_fn,
                         rhs_module=rhs.lean_module,
                         rhs_qualified_fn=rhs.qualified_fn,
+                        precondition_lean=task.protocol.precondition_lean,
                         timeout_s=timeout_s,
                         runner=_run_subprocess,
                     )

@@ -19,7 +19,7 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 from cocotb_tools.runner import get_runner
 
@@ -36,6 +36,26 @@ class PortSpec:
     width: int
 
 
+@runtime_checkable
+class RefSpec(Protocol):
+    """Unified golden reference specification protocol (Python, C/C++, or Sail; Decision D6)."""
+
+    name: str
+    inputs: Tuple[PortSpec, ...]
+    outputs: Tuple[PortSpec, ...]
+    lean_module: str
+    lean_namespace: str
+    entry_fn: str
+
+    def translate_to_lean(self, out_lean: Optional[Path] = None) -> str:
+        """Emit the executable Lean 4 REF module and optionally write it to `out_lean`."""
+        ...
+
+    def eval_native(self, inputs: Dict[str, int]) -> Dict[str, int]:
+        """Evaluate the native golden reference (Python or compiled C/C++ oracle) on one input."""
+        ...
+
+
 @dataclass(frozen=True)
 class PythonRefSpec:
     """Metadata describing a Python golden reference function for a hardware transaction."""
@@ -47,6 +67,12 @@ class PythonRefSpec:
     lean_module: str
     lean_namespace: str
     entry_fn: str = "eval"
+
+    def translate_to_lean(self, out_lean: Optional[Path] = None) -> str:
+        return translate_python_ref_to_lean(self, out_lean=out_lean)
+
+    def eval_native(self, inputs: Dict[str, int]) -> Dict[str, int]:
+        return self.func(**inputs)
 
 
 @dataclass

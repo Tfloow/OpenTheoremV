@@ -121,7 +121,7 @@ def confirm_bug_in_sim(
         p.name: obs_row[out_idx[p.name]]
         for p in protocol.result_ports
     }
-    ref_outputs = task.ref_spec.func(**trigger_inputs)
+    ref_outputs = task.ref_spec.eval_native(trigger_inputs)
 
     confirmed = (not done_seen) or (rtl_outputs != ref_outputs)
     elapsed_s = round(time.perf_counter() - t0, 3)

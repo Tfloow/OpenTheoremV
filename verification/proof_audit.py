@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 ALLOWED_STD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
-LRAT_AXIOM_RE = re.compile(r"^TheoremV\.[A-Za-z0-9_.']+\._native\.bv_decide\.ax_\d+_\d+$")
+LRAT_AXIOM_RE = re.compile(
+    r"^(?:TheoremV|TheoremVPhase3)\.[A-Za-z0-9_.']+\._native\.bv_decide\.ax_\d+_\d+$"
+)
 AXIOM_BLOCK_RE = re.compile(
     r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]",
     re.MULTILINE | re.DOTALL,
@@ -191,6 +193,16 @@ class EdgeAuditResult:
     error_message: str = ""
 
 
+def format_theorem_binders(
+    ref_input_type: str,
+    precondition_lean: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Single source of truth for `(binder_decl, call_args)` on equivalence theorems (Decision D6)."""
+    if precondition_lean and precondition_lean.strip():
+        return f"(inp : {ref_input_type}) (hpre : {precondition_lean.strip()})", "inp hpre"
+    return f"(inp : {ref_input_type})", "inp"
+
+
 def build_edge_audit_snippet(
     *,
     edge_module: str,
@@ -201,15 +213,17 @@ def build_edge_audit_snippet(
     lhs_qualified_fn: str,
     rhs_module: str,
     rhs_qualified_fn: str,
+    precondition_lean: Optional[str] = None,
 ) -> str:
     """Build a Lean 4 snippet that type-checks an edge theorem and prints its axioms."""
     imports = list(dict.fromkeys([ref_module, lhs_module, rhs_module, edge_module]))
     full_thm = f"{edge_module}.{theorem_name}"
+    binders, call_args = format_theorem_binders(ref_input_type, precondition_lean)
     lines = [
         *[f"import {m}" for m in imports],
         "",
-        f"example (inp : {ref_input_type}) : {lhs_qualified_fn} inp = {rhs_qualified_fn} inp :=",
-        f"  {full_thm} inp",
+        f"example {binders} : {lhs_qualified_fn} inp = {rhs_qualified_fn} inp :=",
+        f"  {full_thm} {call_args}",
         "",
         f"#print axioms {full_thm}",
         "",
@@ -228,6 +242,7 @@ def verify_edge_theorem(
     lhs_qualified_fn: str,
     rhs_module: str,
     rhs_qualified_fn: str,
+    precondition_lean: Optional[str] = None,
     timeout_s: float = 120.0,
     runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
 ) -> EdgeAuditResult:
@@ -241,6 +256,7 @@ def verify_edge_theorem(
         lhs_qualified_fn=lhs_qualified_fn,
         rhs_module=rhs_module,
         rhs_qualified_fn=rhs_qualified_fn,
+        precondition_lean=precondition_lean,
     )
     cmd = ["lake", "env", "lean", "--stdin"]
     if runner is not None:
@@ -316,10 +332,11 @@ def audit_all_proofs(
     lean_dir: Path,
     repo_root: Optional[Path] = None,
     build_time_gate_s: float = 15.0,
+    lib_name: str = "TheoremV",
 ) -> dict:
-    """Audit all proof files under `lean_dir / 'TheoremV'` via `lake build` + `#print axioms`."""
+    """Audit all proof files under `lean_dir / lib_name` via `lake build` + `#print axioms`."""
     env = lean_env()
-    src_dir = lean_dir / "TheoremV"
+    src_dir = lean_dir / lib_name
     forbidden_hits = scan_forbidden_tokens(src_dir, repo_root=repo_root or lean_dir.parent)
     proof_files = discover_proof_files(src_dir)
 

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
-from verification.ref_translator import PortSpec, PythonRefSpec
+from verification.ref_translator import PortSpec, PythonRefSpec, RefSpec
 
 IRKind = Literal["duv", "state_ir", "temporal_ir", "spec_ir", "ref"]
 EdgeStatus = Literal["pending", "filtered", "proving", "proved", "timeout", "counterexample", "error"]
@@ -26,9 +26,12 @@ def content_fingerprint(*parts: str) -> str:
     return h.hexdigest()[:16]
 
 
+ProtocolMode = Literal["combinational", "fixed_latency", "handshake"]
+
+
 @dataclass(frozen=True)
 class TransactionProtocol:
-    """Describes how a multi-cycle (or combinational) RTL transaction maps to REF inputs/outputs."""
+    """Describes how a combinational, fixed-latency, or handshake RTL transaction maps to REF."""
 
     clock_port: Optional[str]
     reset_port: Optional[str]
@@ -40,6 +43,19 @@ class TransactionProtocol:
     result_ports: Tuple[PortSpec, ...]
     rtl_input_order: Tuple[str, ...]
     rtl_output_order: Tuple[str, ...]
+    mode: Optional[ProtocolMode] = None
+    valid_in_port: Optional[str] = None
+    ready_in_port: Optional[str] = None
+    valid_out_port: Optional[str] = None
+    ready_out_port: Optional[str] = None
+    max_cycles: int = 0
+    precondition_lean: Optional[str] = None
+
+    @property
+    def effective_mode(self) -> ProtocolMode:
+        if self.mode is not None:
+            return self.mode
+        return "combinational" if self.clock_port is None else "fixed_latency"
 
 
 @dataclass(frozen=True)
@@ -50,12 +66,14 @@ class VerificationTask:
     rtl_files: Tuple[Path, ...]
     top: str
     protocol: TransactionProtocol
-    ref_spec: PythonRefSpec
+    ref_spec: RefSpec
     duv_wrapper_fn: str
     duv_lean_module: str
     duv_lean_namespace: str
     proof_namespace: str
     soundness_cycles: int = 10_000
+    lean_lib_name: str = "TheoremV"
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None
 
 
 @dataclass
