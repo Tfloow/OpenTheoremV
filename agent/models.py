@@ -50,6 +50,10 @@ class TransactionProtocol:
     ready_out_port: Optional[str] = None
     max_cycles: int = 0
     precondition_lean: Optional[str] = None
+    rtl_input_map: Tuple[Tuple[str, str], ...] = ()
+    rtl_output_map: Tuple[Tuple[str, str], ...] = ()
+    rtl_input_widths: Tuple[Tuple[str, int], ...] = ()
+    rtl_input_defaults: Tuple[Tuple[str, int], ...] = ()
 
     @property
     def effective_mode(self) -> ProtocolMode:
@@ -74,6 +78,9 @@ class VerificationTask:
     soundness_cycles: int = 10_000
     lean_lib_name: str = "TheoremV"
     input_filter: Optional[Callable[[Dict[str, int]], bool]] = None
+    defines: Tuple[str, ...] = ()
+    include_dirs: Tuple[Path, ...] = ()
+    use_lean_package: bool = False
 
 
 @dataclass

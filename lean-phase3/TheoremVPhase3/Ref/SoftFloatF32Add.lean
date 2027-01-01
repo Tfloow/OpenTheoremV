@@ -43,6 +43,13 @@ def softfloat_roundPackToF32 (sign : Bool) (exp : BitVec 64) (sig : BitVec 64) (
   let _lbl_packReturn (exp : BitVec 64) (isTiny : Bool) (roundBits : BitVec 8) (roundIncrement : BitVec 8) (roundNearEven : Bool) (roundingMode : BitVec 8) (sig : BitVec 64) (sign : Bool) (uZ : BitVec 32) (uiZ : BitVec 64) (_flags : BitVec 8) : (BitVec 32 × BitVec 8) :=
     let uiZ : BitVec 64 := (((BitVec.zeroExtend 64 ((((BitVec.shiftLeft ((if (sign) then 1#32 else 0#32)) ((BitVec.ofNat 32 31).toNat))) + ((BitVec.shiftLeft ((BitVec.truncate 32 (exp))) ((BitVec.ofNat 32 23).toNat))))))) + (sig))
     _lbl_uiZ exp isTiny roundBits roundIncrement roundNearEven roundingMode sig sign uZ uiZ _flags
+  let isTiny : Bool := false
+  let roundBits : BitVec 8 := 0#8
+  let roundIncrement : BitVec 8 := 0#8
+  let roundNearEven : Bool := false
+  let roundingMode : BitVec 8 := 0#8
+  let uZ : BitVec 32 := 0#32
+  let uiZ : BitVec 64 := 0#64
   let roundingMode : BitVec 8 := 0#8
   let roundNearEven : Bool := false
   let roundIncrement : BitVec 8 := 0#8
@@ -117,6 +124,16 @@ def softfloat_addMagsF32 (uiA : BitVec 64) (uiB : BitVec 64) (_rm : BitVec 8) (_
     let (_call_1, _flags) := (softfloat_propagateNaNF32UI (uiA) (uiB) _flags)
     let uiZ : BitVec 64 := _call_1
     _lbl_uiZ expA expB expDiff expZ sigA sigB sigZ signZ uZ uiA uiB uiZ _flags
+  let expA : BitVec 64 := 0#64
+  let expB : BitVec 64 := 0#64
+  let expDiff : BitVec 64 := 0#64
+  let expZ : BitVec 64 := 0#64
+  let sigA : BitVec 64 := 0#64
+  let sigB : BitVec 64 := 0#64
+  let sigZ : BitVec 64 := 0#64
+  let signZ : Bool := false
+  let uZ : BitVec 32 := 0#32
+  let uiZ : BitVec 64 := 0#64
   let expA : BitVec 64 := 0#64
   let sigA : BitVec 64 := 0#64
   let expB : BitVec 64 := 0#64
@@ -232,6 +249,19 @@ def softfloat_subMagsF32 (uiA : BitVec 64) (uiB : BitVec 64) (_rm : BitVec 8) (_
     let (_call_1, _flags) := (softfloat_propagateNaNF32UI (uiA) (uiB) _flags)
     let uiZ : BitVec 64 := _call_1
     _lbl_uiZ expA expB expDiff expZ shiftDist sigA sigB sigDiff sigX sigY signZ uZ uiA uiB uiZ _flags
+  let expA : BitVec 64 := 0#64
+  let expB : BitVec 64 := 0#64
+  let expDiff : BitVec 64 := 0#64
+  let expZ : BitVec 64 := 0#64
+  let shiftDist : BitVec 8 := 0#8
+  let sigA : BitVec 64 := 0#64
+  let sigB : BitVec 64 := 0#64
+  let sigDiff : BitVec 64 := 0#64
+  let sigX : BitVec 64 := 0#64
+  let sigY : BitVec 64 := 0#64
+  let signZ : Bool := false
+  let uZ : BitVec 32 := 0#32
+  let uiZ : BitVec 64 := 0#64
   let expA : BitVec 64 := 0#64
   let sigA : BitVec 64 := 0#64
   let expB : BitVec 64 := 0#64

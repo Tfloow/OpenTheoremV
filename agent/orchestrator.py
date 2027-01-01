@@ -63,8 +63,18 @@ def emit_duv_wrapper_lean(task: VerificationTask) -> str:
     def _mk_duv_inp(*, rst_asserted: bool, start_val: int, use_operands: bool, ready_out_val: int = 1) -> str:
         fields: List[str] = []
         op_map = {p.name: p.width for p in proto.operand_ports}
+        in_map = dict(proto.rtl_input_map)
+        width_map = dict(proto.rtl_input_widths)
+        default_map = dict(proto.rtl_input_defaults)
         for pname in proto.rtl_input_order:
             fname = sanitize_ident(pname, prefix="in_")
+            # Resolve RTL input port -> REF operand name (explicit map, exact match, or Chisel `io_` prefix)
+            ref_op = in_map.get(pname)
+            if ref_op is None:
+                if pname in op_map:
+                    ref_op = pname
+                elif pname.startswith("io_") and pname[3:] in op_map:
+                    ref_op = pname[3:]
             if proto.reset_port is not None and pname == proto.reset_port:
                 bit = (1 if rst_asserted else 0) if proto.reset_active_high else (0 if rst_asserted else 1)
                 fields.append(f"{fname} := {bit}#1")
@@ -72,17 +82,29 @@ def emit_duv_wrapper_lean(task: VerificationTask) -> str:
                 fields.append(f"{fname} := {start_val}#1")
             elif proto.ready_out_port is not None and pname == proto.ready_out_port:
                 fields.append(f"{fname} := {ready_out_val}#1")
-            elif use_operands and pname in op_map:
-                fields.append(f"{fname} := inp.{sanitize_ident(pname, prefix='in_')}")
+            elif use_operands and ref_op is not None and ref_op in op_map:
+                fields.append(f"{fname} := inp.{sanitize_ident(ref_op, prefix='in_')}")
             else:
-                w = op_map.get(pname, 1)
-                fields.append(f"{fname} := 0#{w}")
+                w = width_map.get(pname, op_map.get(ref_op, 1) if ref_op is not None else 1)
+                val = default_map.get(pname, 0)
+                fields.append(f"{fname} := {val}#{w}")
         return "{ " + ", ".join(fields) + " }" if fields else "{}"
 
-    out_fields = [
-        f"{sanitize_ident(p.name, prefix='out_')} := out.{sanitize_ident(p.name, prefix='out_')}"
-        for p in proto.result_ports
-    ]
+    out_map = dict(proto.rtl_output_map)
+    rtl_out_set = set(proto.rtl_output_order)
+    out_fields = []
+    for p in proto.result_ports:
+        rtl_p = out_map.get(p.name)
+        if rtl_p is None:
+            if p.name in rtl_out_set:
+                rtl_p = p.name
+            elif f"io_{p.name}" in rtl_out_set:
+                rtl_p = f"io_{p.name}"
+            else:
+                rtl_p = p.name
+        out_fields.append(
+            f"{sanitize_ident(p.name, prefix='out_')} := out.{sanitize_ident(rtl_p, prefix='out_')}"
+        )
     out_lit = "{ " + ", ".join(out_fields) + " }"
 
     if mode == "handshake":
@@ -349,6 +371,12 @@ class TheoremVOrchestrator:
             num_cycles=task.soundness_cycles,
             reset_port=task.protocol.reset_port,
             reset_active_high=task.protocol.reset_active_high,
+            lean_dir=self.lean_dir,
+            lean_lib_name=task.lean_lib_name,
+            lean_module=task.duv_lean_module,
+            defines=task.defines,
+            include_dirs=task.include_dirs,
+            use_package=task.use_lean_package,
         )
         metrics.translator_validation_cycles = val.num_cycles
         metrics.translator_mismatches = val.mismatches

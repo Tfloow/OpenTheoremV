@@ -29,39 +29,62 @@ def build_transaction_vectors(
     Returns `(vectors, warmup_cycles)`.
     """
     vectors: List[List[int]] = []
-    warmup_cycles = 2 if protocol.reset_port is not None else 0
+    mode = protocol.effective_mode
+    warmup_cycles = 2 if (protocol.clock_port is not None and protocol.reset_port is not None) else 0
+    valid_in_port = protocol.valid_in_port or protocol.start_port
+    in_map = dict(protocol.rtl_input_map)
+    default_map = dict(protocol.rtl_input_defaults)
 
-    def _make_row(*, rst_asserted: bool, start_val: int, drive_operands: bool) -> List[int]:
+    def _make_row(
+        *,
+        rst_asserted: bool,
+        start_val: int,
+        drive_operands: bool,
+        ready_out_val: int = 1,
+    ) -> List[int]:
         row: List[int] = []
         for pname in protocol.rtl_input_order:
+            ref_op = in_map.get(pname)
+            if ref_op is None:
+                if pname in operand_values:
+                    ref_op = pname
+                elif pname.startswith("io_") and pname[3:] in operand_values:
+                    ref_op = pname[3:]
             if protocol.reset_port is not None and pname == protocol.reset_port:
                 if protocol.reset_active_high:
                     row.append(1 if rst_asserted else 0)
                 else:
                     row.append(0 if rst_asserted else 1)
-            elif protocol.start_port is not None and pname == protocol.start_port:
+            elif valid_in_port is not None and pname == valid_in_port:
                 row.append(start_val)
-            elif drive_operands and pname in operand_values:
-                row.append(operand_values[pname])
+            elif protocol.ready_out_port is not None and pname == protocol.ready_out_port:
+                row.append(ready_out_val)
+            elif drive_operands and ref_op is not None and ref_op in operand_values:
+                row.append(operand_values[ref_op])
             else:
-                row.append(0)
+                row.append(default_map.get(pname, 0))
         return row
 
-    if protocol.clock_port is None:
+    if mode == "combinational" or protocol.clock_port is None:
         # Purely combinational circuit
-        vectors.append(_make_row(rst_asserted=False, start_val=0, drive_operands=True))
+        vectors.append(_make_row(rst_asserted=False, start_val=0, drive_operands=True, ready_out_val=1))
         return vectors, 0
 
     # 1. Reset warmup cycles
     for _ in range(warmup_cycles):
-        vectors.append(_make_row(rst_asserted=True, start_val=0, drive_operands=False))
+        vectors.append(_make_row(rst_asserted=True, start_val=0, drive_operands=False, ready_out_val=0))
 
-    # 2. Launch cycle (assert start + drive operands)
-    vectors.append(_make_row(rst_asserted=False, start_val=1, drive_operands=True))
+    # 2. Launch cycle (assert start/in_valid + drive operands)
+    vectors.append(_make_row(rst_asserted=False, start_val=1, drive_operands=True, ready_out_val=1))
 
-    # 3. Wait `latency_cycles` for computation + 1 observation cycle
-    for _ in range(protocol.latency_cycles + 1):
-        vectors.append(_make_row(rst_asserted=False, start_val=0, drive_operands=True))
+    # 3. Wait cycles: `max_cycles` for handshake, `latency_cycles + 1` for fixed_latency
+    wait_cycles = (
+        max(protocol.max_cycles, protocol.latency_cycles, 1)
+        if mode == "handshake"
+        else (protocol.latency_cycles + 1)
+    )
+    for _ in range(wait_cycles):
+        vectors.append(_make_row(rst_asserted=False, start_val=0, drive_operands=True, ready_out_val=1))
 
     return vectors, warmup_cycles
 
@@ -104,23 +127,32 @@ def confirm_bug_in_sim(
     )
 
     out_idx = {name: i for i, name in enumerate(protocol.rtl_output_order)}
+    valid_out_port = protocol.valid_out_port or protocol.done_port
+    out_map = dict(protocol.rtl_output_map)
 
-    # Locate the observation cycle: first post-launch cycle where `done == 1`
+    # Locate the observation cycle: first post-launch cycle where `done`/`valid_out == 1`
     done_seen = True
     obs_row = sim_rows[-1]
-    if protocol.done_port is not None and protocol.done_port in out_idx:
+    if valid_out_port is not None and valid_out_port in out_idx:
         done_seen = False
-        done_i = out_idx[protocol.done_port]
+        done_i = out_idx[valid_out_port]
         for row in sim_rows[warmup_cycles + 1 :]:
             if row[done_i] == 1:
                 obs_row = row
                 done_seen = True
                 break
 
-    rtl_outputs = {
-        p.name: obs_row[out_idx[p.name]]
-        for p in protocol.result_ports
-    }
+    rtl_outputs: Dict[str, int] = {}
+    for p in protocol.result_ports:
+        rtl_p = out_map.get(p.name)
+        if rtl_p is None:
+            if p.name in out_idx:
+                rtl_p = p.name
+            elif f"io_{p.name}" in out_idx:
+                rtl_p = f"io_{p.name}"
+            else:
+                rtl_p = p.name
+        rtl_outputs[p.name] = obs_row[out_idx[rtl_p]]
     ref_outputs = task.ref_spec.eval_native(trigger_inputs)
 
     confirmed = (not done_seen) or (rtl_outputs != ref_outputs)
@@ -128,9 +160,14 @@ def confirm_bug_in_sim(
     if confirmed:
         repro = _render_minimal_repro_script(task, trigger_inputs, rtl_outputs, ref_outputs)
         if not done_seen:
+            budget = (
+                max(protocol.max_cycles, protocol.latency_cycles, 1)
+                if protocol.effective_mode == "handshake"
+                else protocol.latency_cycles
+            )
             repro += (
-                f"# Handshake fault: `{protocol.done_port}` never asserted after "
-                f"{protocol.latency_cycles} post-launch cycles.\n"
+                f"# Handshake fault: `{valid_out_port}` never asserted after "
+                f"{budget} post-launch cycles.\n"
             )
     else:
         repro = None

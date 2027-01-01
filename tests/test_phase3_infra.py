@@ -293,3 +293,103 @@ def test_native_diff_filter_100k_and_interpret_below_10k():
         assert res_bug.first_counterexample["inputs"] == {"a": 50000}
     finally:
         mod_path.unlink(missing_ok=True)
+
+
+def test_live_cli_backend_forwards_precondition_and_proofs_dir_hint():
+    """AntigravityCLIBackend must forward precondition_lean, ref_input_type, and TheoremVPhase3 proofs dir."""
+    import asyncio
+    from agent.agy_cli_backend import AGYCLIConfig, AntigravityCLIBackend
+
+    captured_cmds: list[list[str]] = []
+
+    async def fake_runner(cmd, cwd, timeout_s):
+        captured_cmds.append(cmd)
+        return (
+            0,
+            '{"response": "{\\"status\\":\\"error\\",\\"lean_code\\":\\"\\",\\"counterexample\\":null,\\"summary\\":\\"probe\\"}", "conversation_id": "c1"}',
+            "",
+        )
+
+    async def run():
+        ref = PythonRefSpec(
+            "fadd",
+            lambda a, b, rm: {"result": 0, "fflags": 0},
+            (PortSpec("a", 32), PortSpec("b", 32), PortSpec("rm", 3)),
+            (PortSpec("result", 32), PortSpec("fflags", 5)),
+            "TheoremVPhase3.Ref.SoftFloatF32Add",
+            "TheoremVPhase3.Ref.SoftFloatF32Add",
+        )
+        proto = TransactionProtocol(
+            None, None, True, None, None, 0, ref.inputs, ref.outputs,
+            ("io_a", "io_b", "io_rm"), ("io_result", "io_fflags"),
+            mode="combinational", precondition_lean="inp.rm.toNat < 5",
+        )
+        task = VerificationTask(
+            "fadd", (Path("FADD.v"),), "FADD", proto, ref, "duv_eval",
+            "TheoremVPhase3.Generated.FudianFadd", "TheoremVPhase3.Generated.FudianFadd.FADD",
+            "TheoremVPhase3.Proofs.FudianFadd", lean_lib_name="TheoremVPhase3",
+        )
+        duv = IRNode("DUV", "duv", "TheoremVPhase3.Proofs.FudianFadd.DuvWrapper", "TheoremVPhase3.Proofs.FudianFadd.DuvWrapper", "duv_eval", "def duv_eval := ...")
+        ref_n = IRNode("REF", "ref", ref.lean_module, ref.lean_namespace, "eval", "def eval := ...")
+        edge = ProofEdge("DUV", "REF", "duv_eq_ref", "TheoremVPhase3.Proofs.FudianFadd.Edge_DUV_to_REF")
+        backend = AntigravityCLIBackend(AGYCLIConfig(), runner=fake_runner)
+        async with backend.open_session(task, REPO_ROOT / "lean-phase3") as sess:
+            await sess.prove_edge(task, duv, ref_n, edge)
+
+    asyncio.run(run())
+    prompt = [a for a in captured_cmds[0] if a.startswith("--print=")][0]
+    assert "(inp : TheoremVPhase3.Ref.SoftFloatF32Add.Input) (hpre : inp.rm.toNat < 5)" in prompt
+    assert "lean-phase3/TheoremVPhase3/Proofs/" in prompt
+
+
+def test_handshake_bug_replay_vectors_and_chisel_duv_wrapper():
+    """Handshake bug replay drives in_valid/out_ready for max_cycles; DuvWrapper maps Chisel `io_*` & multi-bit defaults."""
+    import inspect
+    from verification.bug_replay import build_transaction_vectors
+    from verification.diff_validator import validate_rtl_against_lean
+
+    ref = PythonRefSpec(
+        "fdiv",
+        lambda a, b, rm: {"result": 0, "fflags": 0},
+        (PortSpec("a", 32), PortSpec("b", 32), PortSpec("rm", 3)),
+        (PortSpec("result", 32), PortSpec("fflags", 5)),
+        "TheoremVPhase3.Ref.SoftFloatF32Div",
+        "TheoremVPhase3.Ref.SoftFloatF32Div",
+    )
+    proto = TransactionProtocol(
+        clock_port="clk", reset_port="rst", reset_active_high=True,
+        start_port=None, done_port=None, latency_cycles=0,
+        operand_ports=ref.inputs, result_ports=ref.outputs,
+        rtl_input_order=("rst", "in_valid", "out_ready", "io_a", "io_b", "io_rm", "cfg_mode"),
+        rtl_output_order=("in_ready", "out_valid", "io_result", "io_fflags"),
+        mode="handshake",
+        valid_in_port="in_valid", ready_in_port="in_ready",
+        valid_out_port="out_valid", ready_out_port="out_ready",
+        max_cycles=25,
+        precondition_lean="inp.rm.toNat < 5",
+        rtl_input_widths=(("cfg_mode", 4),),
+        rtl_input_defaults=(("cfg_mode", 3),),
+    )
+    vecs, warmup = build_transaction_vectors(proto, {"a": 10, "b": 20, "rm": 0})
+    assert warmup == 2
+    assert len(vecs) == 2 + 1 + 25
+    # Launch cycle: rst=0, in_valid=1, out_ready=1, io_a=10, io_b=20, io_rm=0, cfg_mode=3
+    assert vecs[2] == [0, 1, 1, 10, 20, 0, 3]
+    # Post-launch wait cycles keep out_ready=1
+    assert all(v[2] == 1 for v in vecs[3:])
+
+    task = VerificationTask(
+        "fdiv", (Path("FDIV.v"),), "FDIV", proto, ref, "duv_eval",
+        "TheoremVPhase3.Generated.FudianFdiv", "TheoremVPhase3.Generated.FudianFdiv.FDIV",
+        "TheoremVPhase3.Proofs.FudianFdiv", lean_lib_name="TheoremVPhase3",
+    )
+    wrapper = emit_duv_wrapper_lean(task)
+    assert "io_a := inp.a" in wrapper
+    assert "io_b := inp.b" in wrapper
+    assert "io_rm := inp.rm" in wrapper
+    assert "cfg_mode := 3#4" in wrapper
+    assert "result := out.io_result, fflags := out.io_fflags" in wrapper
+
+    sig = inspect.signature(validate_rtl_against_lean)
+    for kw in ("lean_dir", "lean_lib_name", "lean_module", "defines", "include_dirs", "use_package"):
+        assert kw in sig.parameters

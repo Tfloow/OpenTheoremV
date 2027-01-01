@@ -442,7 +442,15 @@ class _AGYSession:
         target = find_revisable_ir(chain, failed_edge)
         if target is None:
             return chain, TokenUsage()
-        prompt = build_revise_ir_prompt(target, feedback, mention_check_tool=True)
+        proofs_dir_hint = (
+            f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
+        )
+        prompt = build_revise_ir_prompt(
+            target,
+            feedback,
+            mention_check_tool=True,
+            proofs_dir_hint=proofs_dir_hint,
+        )
         action = f"revise_ir({target.node_id})"
         raw, usage, elapsed_s = await self._chat_or_trace_error(
             self._planner, prompt, role="planner", action=action, model=self._config.planner_model
@@ -527,6 +535,9 @@ class _AGYSession:
     ) -> Tuple[ProverResponse, TokenUsage]:
         operand_ports = task.protocol.operand_ports
         operand_names = [p.name for p in operand_ports]
+        proofs_dir_hint = (
+            f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
+        )
         prompt = build_prove_edge_prompt(
             lhs,
             rhs,
@@ -534,6 +545,9 @@ class _AGYSession:
             mention_check_tool=True,
             operand_names=operand_names,
             feedback=feedback,
+            precondition_lean=task.protocol.precondition_lean,
+            ref_input_type=f"{task.ref_spec.lean_namespace}.Input",
+            proofs_dir_hint=proofs_dir_hint,
         )
         action = f"prove({edge.edge_key})"
         with tempfile.TemporaryDirectory(prefix="theoremv_agy_prover_") as save_dir:

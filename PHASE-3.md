@@ -232,7 +232,7 @@ Follow Steps **3.0 → 3.6 → 3.8** strictly in order to complete core Phase 3 
 
 ### Step 3.4 — Vertical Slice #2: XiangShan Fudian `fmul` + Hierarchy Preservation Ablation
 
-**Goal:** Prove `FMUL(8,24)` (3-stage pipeline with Booth/Wallace compressor submodules, ~1,355 theorems in Table III) and reproduce the paper's **flattened-vs.-hierarchical** ablation (§IV-B(d)).
+**Goal:** Prove `FMUL(8,24)` (purely combinational in pinned `OpenXiangShan/fudian@e1bd469` via `Multiplier(precision + 1, pipeAt = Seq())`, with Booth/Wallace compressor submodules, ~1,355 theorems in Table III) and reproduce the paper's **flattened-vs.-hierarchical** ablation (§IV-B(d)).
 
 **Files to add / modify:**
 - `benchmarks/phase3/fudian_fmul.py` + `lean-phase3/TheoremVPhase3/Ref/SoftFloatF32Mul.lean` (auto-translated from `f32_mul.c` via `c_ref_translator.py`).

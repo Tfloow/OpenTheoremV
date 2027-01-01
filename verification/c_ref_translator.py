@@ -75,8 +75,9 @@ class CType:
         return "()"
 
 
-_SC_INT_RE = re.compile(r"^(?:sc_dt::)?sc_(u?)int<\s*(\d+)\s*>$")
+_SC_INT_RE = re.compile(r"^(?:(?:struct|class)\s+)?(?:sc_dt::)?sc_(u?)int<\s*(\d+)\s*>$")
 _ARRAY_RE = re.compile(r"^(.+?)\s*\[\s*\d+\s*\]$")
+_PTR_RE = re.compile(r"^(.+?)\s*\*$")
 _BITPUN_32_TYPES = frozenset({"float32_t", "struct float32_t", "union ui32_f32", "ui32_f32"})
 _BITPUN_64_TYPES = frozenset({"float64_t", "struct float64_t", "union ui64_f64", "ui64_f64"})
 
@@ -129,11 +130,17 @@ def parse_clang_type(type_info: Optional[dict]) -> CType:
             is_unsigned = bool(m_sc.group(1))
             return CType("bv", int(m_sc.group(2)), not is_unsigned)
 
-    # Fixed-size array (e.g. `unsigned char[256]`)
+    # Fixed-size array (e.g. `unsigned char[256]`) or read-only pointer parameter (`const uint16_t *`)
     m_arr = _ARRAY_RE.match(raw_d)
     if m_arr:
         elem = parse_clang_type({"qualType": m_arr.group(1)})
         return CType("array", elem_width=elem.width or 8)
+    m_ptr = _PTR_RE.match(raw_d)
+    if m_ptr:
+        elem_raw = m_ptr.group(1).strip()
+        if elem_raw != "void":
+            elem = parse_clang_type({"qualType": elem_raw})
+            return CType("array", elem_width=elem.width or 8)
 
     if raw_d in ("void",):
         return CType("void")
@@ -322,6 +329,17 @@ def _index_translation_units(
                 fname = node.get("name", "")
                 if fname and fname not in idx.functions:
                     idx.functions[fname] = node
+            elif kind == "CXXRecordDecl":
+                cname = node.get("name", "")
+                for ch in node.get("inner", ()):
+                    if ch.get("kind") == "CXXMethodDecl" and _find_body(ch) is not None:
+                        mname = ch.get("name", "")
+                        if mname and mname not in idx.functions:
+                            idx.functions[mname] = ch
+                        if cname and mname:
+                            qual = f"{cname}::{mname}"
+                            if qual not in idx.functions:
+                                idx.functions[qual] = ch
             elif kind == "RecordDecl" and node.get("tagUsed") == "struct":
                 sname = node.get("name", "")
                 if sname and sname not in ("float32_t", "float64_t") and sname not in idx.structs:
@@ -471,8 +489,48 @@ class _FnLowerer:
         """Lower a C expression. Returns `(lean_expr, ctype, flags_update_expr_or_none)`."""
         kind = node.get("kind")
 
-        if kind == "ParenExpr":
+        if kind in ("ParenExpr", "ExprWithCleanups", "MaterializeTemporaryExpr", "CXXBindTemporaryExpr"):
             return self._lower_expr(node["inner"][0], env)
+
+        if kind == "ImplicitValueInitExpr":
+            ct = self._expr_type(node)
+            return ct.lean_default(), ct, None
+
+        if kind == "CXXConstructExpr":
+            dst_ct = self._expr_type(node)
+            inner = [c for c in node.get("inner", ()) if c.get("kind") != "CXXDefaultArgExpr"]
+            if not inner:
+                return dst_ct.lean_default(), dst_ct, None
+            e, src_ct, flg = self._lower_expr(inner[0], env)
+            return _coerce_expr(e, src_ct, dst_ct), dst_ct, flg
+
+        if kind == "CXXMemberCallExpr":
+            dst_ct = self._expr_type(node)
+            callee = node["inner"][0]
+            mname = callee.get("name", "")
+            if callee.get("kind") == "MemberExpr" and callee.get("inner"):
+                obj_e, obj_ct, flg = self._lower_expr(callee["inner"][0], env)
+                if mname.startswith("operator ") or mname in ("to_int", "to_uint", "to_int64", "to_uint64"):
+                    return _coerce_expr(obj_e, obj_ct, dst_ct), dst_ct, flg
+            raise ValueError(f"Unsupported C++ member call `{mname}` in `{self.fname}`")
+
+        if kind == "CXXOperatorCallExpr":
+            dst_ct = self._expr_type(node)
+            op_node = node["inner"][0]
+            op_name = op_node.get("referencedDecl", {}).get("name", "")
+            if not op_name and op_node.get("inner"):
+                op_name = op_node["inner"][0].get("referencedDecl", {}).get("name", "")
+            if op_name.startswith("operator"):
+                op_sym = op_name[len("operator") :].strip()
+                if op_sym in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=") and len(node["inner"]) == 3:
+                    synth = {
+                        "kind": "BinaryOperator",
+                        "opcode": op_sym,
+                        "type": node.get("type"),
+                        "inner": [node["inner"][1], node["inner"][2]],
+                    }
+                    return self._lower_expr(synth, env)
+            raise ValueError(f"Unsupported C++ operator call `{op_name}` in `{self.fname}`")
 
         if kind == "ConstantExpr":
             if "inner" in node and node["inner"]:
@@ -511,16 +569,12 @@ class _FnLowerer:
             ct = self.var_types.get(rname) or self._expr_type(node)
             return env.get(rname, _lean_var_name(rname)), ct, None
 
-        if kind in ("ImplicitCastExpr", "CStyleCastExpr", "CXXStaticCastExpr"):
+        if kind in ("ImplicitCastExpr", "CStyleCastExpr", "CXXStaticCastExpr", "CXXFunctionalCastExpr"):
             cast_kind = node.get("castKind", "")
-            dst_ct = self._expr_type(node)
             inner = node["inner"][0]
-            if cast_kind == "ArrayToPointerDecay":
+            if cast_kind in ("ArrayToPointerDecay", "LValueToRValue", "NoOp", "FunctionToPointerDecay"):
                 return self._lower_expr(inner, env)
-            if cast_kind == "LValueToRValue":
-                return self._lower_expr(inner, env)
-            if cast_kind == "NoOp":
-                return self._lower_expr(inner, env)
+            dst_ct = self._expr_type(node)
             e, src_ct, flg = self._lower_expr(inner, env)
             return _coerce_expr(e, src_ct, dst_ct), dst_ct, flg
 
@@ -689,6 +743,15 @@ class _FnLowerer:
                     vname = self._lvalue_root_name(n["inner"][0])
                     if vname:
                         mut.add(vname)
+                elif k == "CXXOperatorCallExpr":
+                    op_node = n["inner"][0]
+                    op_name = op_node.get("referencedDecl", {}).get("name", "")
+                    if not op_name and op_node.get("inner"):
+                        op_name = op_node["inner"][0].get("referencedDecl", {}).get("name", "")
+                    if op_name in ("operator=", "operator+=", "operator-=", "operator*=", "operator&=", "operator|=", "operator^="):
+                        vname = self._lvalue_root_name(n["inner"][1])
+                        if vname:
+                            mut.add(vname)
                 elif k == "CallExpr":
                     cname = self._extract_callee_name(n["inner"][0])
                     if cname in self.idx.functions and self.idx.mutates_flags[cname]:
@@ -758,6 +821,7 @@ class _FnLowerer:
         label_vars: Dict[str, List[str]],
         indent: str,
         fallthrough: Optional[Callable[[Dict[str, str], str], List[str]]] = None,
+        continue_fn: Optional[Callable[[Dict[str, str], str], List[str]]] = None,
     ) -> List[str]:
         """Lower a sequence of statements in CPS / tail-block style."""
         if not stmts:
@@ -772,11 +836,46 @@ class _FnLowerer:
         kind = stmt.get("kind")
 
         if kind == "NullStmt":
-            return self._lower_stmts(rest, env, label_vars, indent, fallthrough)
+            return self._lower_stmts(rest, env, label_vars, indent, fallthrough, continue_fn)
+
+        if kind == "ContinueStmt":
+            if continue_fn is None:
+                raise ValueError(f"`continue` statement outside supported `for` loop in `{self.fname}`")
+            return continue_fn(env, indent)
 
         if kind == "CompoundStmt":
             inner = stmt.get("inner", [])
-            return self._lower_stmts(list(inner) + list(rest), env, label_vars, indent, fallthrough)
+            return self._lower_stmts(list(inner) + list(rest), env, label_vars, indent, fallthrough, continue_fn)
+
+        if kind == "ExprWithCleanups" and stmt.get("inner"):
+            return self._lower_stmts([stmt["inner"][0]] + list(rest), env, label_vars, indent, fallthrough, continue_fn)
+
+        if kind == "CXXOperatorCallExpr":
+            op_node = stmt["inner"][0]
+            op_name = op_node.get("referencedDecl", {}).get("name", "")
+            if not op_name and op_node.get("inner"):
+                op_name = op_node["inner"][0].get("referencedDecl", {}).get("name", "")
+            if op_name == "operator=" and len(stmt["inner"]) == 3:
+                synth = {
+                    "kind": "BinaryOperator",
+                    "opcode": "=",
+                    "type": stmt.get("type"),
+                    "inner": [stmt["inner"][1], stmt["inner"][2]],
+                }
+                return self._lower_stmts([synth] + list(rest), env, label_vars, indent, fallthrough, continue_fn)
+            if op_name in ("operator+=", "operator-=", "operator*=", "operator&=", "operator|=", "operator^=") and len(stmt["inner"]) == 3:
+                base_op = op_name[len("operator") : -1]
+                lhs_n, rhs_n = stmt["inner"][1], stmt["inner"][2]
+                synth = {
+                    "kind": "BinaryOperator",
+                    "opcode": "=",
+                    "type": lhs_n.get("type"),
+                    "inner": [
+                        lhs_n,
+                        {"kind": "BinaryOperator", "opcode": base_op, "type": lhs_n.get("type"), "inner": [lhs_n, rhs_n]},
+                    ],
+                }
+                return self._lower_stmts([synth] + list(rest), env, label_vars, indent, fallthrough, continue_fn)
 
         if kind == "DeclStmt":
             lines: List[str] = []
@@ -797,7 +896,7 @@ class _FnLowerer:
                 else:
                     lines.append(f"{indent}let {lvar} : {vct.lean_type()} := {vct.lean_default()}")
                 new_env[vname] = lvar
-            lines.extend(self._lower_stmts(rest, new_env, label_vars, indent, fallthrough))
+            lines.extend(self._lower_stmts(rest, new_env, label_vars, indent, fallthrough, continue_fn))
             return lines
 
         if kind == "ReturnStmt":
@@ -854,8 +953,8 @@ class _FnLowerer:
                         k_params.append(f"({lvar} : {self.var_types[v].lean_type()})")
                         k_env[v] = lvar
                 k_param_str = (" " + " ".join(k_params)) if k_params else ""
-                lines = [f"{indent}let {k_name}{k_param_str} : {self._lean_ret_type()} :="]
-                lines.extend(self._lower_stmts(rest, k_env, label_vars, indent + "  ", fallthrough))
+                lines = [f"{indent}let {k_name}{k_param_str} : {self._lean_ret_type() if continue_fn is None else '_'} :="]
+                lines.extend(self._lower_stmts(rest, k_env, label_vars, indent + "  ", fallthrough, continue_fn))
 
                 def call_k(branch_env: Dict[str, str], b_indent: str) -> List[str]:
                     k_args = [
@@ -866,21 +965,21 @@ class _FnLowerer:
                     return [f"{b_indent}{k_name}{astr}"]
 
                 lines.append(f"{indent}if {cond_bool} then")
-                lines.extend(self._lower_stmts([then_node], env, label_vars, indent + "  ", call_k))
+                lines.extend(self._lower_stmts([then_node], env, label_vars, indent + "  ", call_k, continue_fn))
                 lines.append(f"{indent}else")
                 if else_node is not None:
-                    lines.extend(self._lower_stmts([else_node], env, label_vars, indent + "  ", call_k))
+                    lines.extend(self._lower_stmts([else_node], env, label_vars, indent + "  ", call_k, continue_fn))
                 else:
                     lines.extend(call_k(env, indent + "  "))
                 return lines
             else:
                 lines = [f"{indent}if {cond_bool} then"]
-                lines.extend(self._lower_stmts([then_node], env, label_vars, indent + "  ", None))
+                lines.extend(self._lower_stmts([then_node], env, label_vars, indent + "  ", None, continue_fn))
                 lines.append(f"{indent}else")
                 if else_node is not None:
-                    lines.extend(self._lower_stmts([else_node], env, label_vars, indent + "  ", None))
+                    lines.extend(self._lower_stmts([else_node], env, label_vars, indent + "  ", None, continue_fn))
                 else:
-                    lines.extend(self._lower_stmts([], env, label_vars, indent + "  ", None))
+                    lines.extend(self._lower_stmts([], env, label_vars, indent + "  ", None, continue_fn))
                 return lines
 
         if kind == "BinaryOperator" and stmt.get("opcode") == "=":
@@ -900,7 +999,7 @@ class _FnLowerer:
                 lvar = _lean_var_name(target)
                 lines.append(f"{indent}let {lvar} : {self.var_types[target].lean_type()} := {val_expr}")
                 new_env[target] = lvar
-            lines.extend(self._lower_stmts(rest, new_env, label_vars, indent, fallthrough))
+            lines.extend(self._lower_stmts(rest, new_env, label_vars, indent, fallthrough, continue_fn))
             return lines
 
         if kind == "CompoundAssignOperator":
@@ -912,7 +1011,7 @@ class _FnLowerer:
                 lvar = _lean_var_name(target)
                 line = f"{indent}let {lvar} : {self.var_types[target].lean_type()} := {val_expr}"
                 new_env[target] = lvar
-            return [line] + self._lower_stmts(rest, new_env, label_vars, indent, fallthrough)
+            return [line] + self._lower_stmts(rest, new_env, label_vars, indent, fallthrough, continue_fn)
 
         if kind == "UnaryOperator" and stmt.get("opcode") in ("++", "--"):
             op = "+" if stmt["opcode"] == "++" else "-"
@@ -924,7 +1023,7 @@ class _FnLowerer:
             lvar = _lean_var_name(target)
             new_env[target] = lvar
             return [f"{indent}let {lvar} : {self.var_types[target].lean_type()} := {assigned}"] + self._lower_stmts(
-                rest, new_env, label_vars, indent, fallthrough
+                rest, new_env, label_vars, indent, fallthrough, continue_fn
             )
 
         if kind == "CallExpr":
@@ -936,13 +1035,40 @@ class _FnLowerer:
                     line = f"{indent}let _flags : BitVec 8 := {ce}"
                 else:
                     line = f"{indent}let (_, _flags) := {ce}"
-                return [line] + self._lower_stmts(rest, env, label_vars, indent, fallthrough)
-            return self._lower_stmts(rest, env, label_vars, indent, fallthrough)
+                return [line] + self._lower_stmts(rest, env, label_vars, indent, fallthrough, continue_fn)
+            return self._lower_stmts(rest, env, label_vars, indent, fallthrough, continue_fn)
 
         if kind == "ForStmt":
             return self._lower_for_stmt(stmt, rest, env, label_vars, indent, fallthrough)
 
         raise ValueError(f"Unsupported statement `{kind}` in `{self.fname}`")
+
+    def _extract_for_step(self, inc_e: dict, loop_var: str) -> int:
+        """Extract positive constant step from a `for` loop increment expression."""
+        kind = inc_e.get("kind")
+        if kind == "UnaryOperator" and inc_e.get("opcode") == "++":
+            if self._lvalue_root_name(inc_e["inner"][0]) == loop_var:
+                return 1
+        elif kind == "CompoundAssignOperator" and inc_e.get("opcode") == "+=":
+            if self._lvalue_root_name(inc_e["inner"][0]) == loop_var:
+                step = _eval_const_int(inc_e["inner"][1])
+                if step is not None and step > 0:
+                    return step
+        elif kind == "BinaryOperator" and inc_e.get("opcode") == "=":
+            lhs, rhs = inc_e["inner"][0], inc_e["inner"][1]
+            if (
+                self._lvalue_root_name(lhs) == loop_var
+                and rhs.get("kind") == "BinaryOperator"
+                and rhs.get("opcode") == "+"
+            ):
+                r0, r1 = rhs["inner"][0], rhs["inner"][1]
+                # Unwrap LValueToRValue cast on loop var
+                r0_u = r0["inner"][0] if r0.get("kind") == "ImplicitCastExpr" and r0.get("inner") else r0
+                if self._lvalue_root_name(r0_u) == loop_var:
+                    step = _eval_const_int(r1)
+                    if step is not None and step > 0:
+                        return step
+        raise ValueError(f"Unsupported `for` loop increment in `{self.fname}` (must be `++` or `+= const > 0`)")
 
     def _lower_for_stmt(
         self,
@@ -953,7 +1079,7 @@ class _FnLowerer:
         indent: str,
         fallthrough: Optional[Callable[[Dict[str, str], str], List[str]]],
     ) -> List[str]:
-        """Lower bounded `for (int i = lo; i < hi; i++) { body }` to `List.foldl` (NVDLA CMAC)."""
+        """Lower bounded `for (int i = lo; i < hi; i += step) { body }` to `List.foldl` (NVDLA CMAC)."""
         inner = stmt.get("inner", [])
         if len(inner) < 5:
             raise ValueError(f"Unsupported `ForStmt` shape in `{self.fname}`")
@@ -977,6 +1103,8 @@ class _FnLowerer:
         hi = _eval_const_int(cond_e["inner"][1])
         if lo is None or hi is None or hi < lo:
             raise ValueError(f"Non-constant `for` bounds ({lo}, {hi}) in `{self.fname}`")
+        step = self._extract_for_step(inc_e, loop_var)
+        num_iters = (hi - lo + step - 1) // step if hi > lo else 0
 
         mut_vars = sorted(v for v in self._mutated_vars_in_stmts([body_s]) if v != loop_var and (v == SF_FLAGS_VAR or v in env))
         if not mut_vars:
@@ -998,11 +1126,12 @@ class _FnLowerer:
             tup = "(" + ", ".join(vals) + ")" if len(vals) > 1 else vals[0]
             return [f"{b_indent}{tup}"]
 
+        idx_expr = f"({lo} + _idx)" if step == 1 else f"({lo} + _idx * {step})"
         lines = [
-            f"{indent}let {init_tuple} := (List.range {hi - lo}).foldl (fun {init_tuple} _idx =>",
-            f"{indent}  let {l_loop_var} : {loop_ct.lean_type()} := BitVec.ofNat {loop_ct.width} ({lo} + _idx)",
+            f"{indent}let {init_tuple} := (List.range {num_iters}).foldl (fun {init_tuple} _idx =>",
+            f"{indent}  let {l_loop_var} : {loop_ct.lean_type()} := BitVec.ofNat {loop_ct.width} {idx_expr}",
         ]
-        lines.extend(self._lower_stmts([body_s], body_env, label_vars, indent + "  ", return_state))
+        lines.extend(self._lower_stmts([body_s], body_env, label_vars, indent + "  ", return_state, return_state))
         lines.append(f"{indent}) {init_tuple}")
 
         new_env = dict(env)
@@ -1019,10 +1148,20 @@ class _FnLowerer:
         top_stmts = list(body.get("inner", ()))
 
         # Split top-level statements into `(entry_stmts, [(label_name, stmts), ...])`
-        # Note: Clang nests the labeled statement inside `LabelStmt.inner[0]`, and consecutive
-        # labels like `propagateNaN: ... uiZ: ...` appear sequentially at top level.
+        # Also hoist nested labels inside single-branch `if (cond) { label: ... }`
+        # (e.g. `completeCancellation:` in SoftFloat `s_mulAddF32.c`).
         self._label_id_to_name: Dict[str, str] = {}
         segments: List[Tuple[Optional[str], List[dict]]] = [(None, [])]
+        synth_skip_counter = [0]
+
+        def _unwrap_single_label(node: dict) -> Optional[dict]:
+            if node.get("kind") == "LabelStmt":
+                return node
+            if node.get("kind") == "CompoundStmt":
+                inner = node.get("inner", [])
+                if inner and inner[0].get("kind") == "LabelStmt":
+                    return node
+            return None
 
         def _flatten_labels(st_list: Sequence[dict]) -> None:
             for s in st_list:
@@ -1034,6 +1173,34 @@ class _FnLowerer:
                     inner = s.get("inner", [])
                     if inner:
                         _flatten_labels(inner)
+                elif (
+                    s.get("kind") == "IfStmt"
+                    and not s.get("hasElse")
+                    and len(s.get("inner", [])) >= 2
+                    and _unwrap_single_label(s["inner"][1]) is not None
+                ):
+                    # Rewrite `if (cond) { L: body }` -> `if (!cond) goto _skip; L: body; _skip:`
+                    synth_skip_counter[0] += 1
+                    skip_lbl = f"_skip_if_{synth_skip_counter[0]}"
+                    cond_node = s["inner"][0]
+                    neg_cond = {
+                        "kind": "UnaryOperator",
+                        "opcode": "!",
+                        "type": {"qualType": "int", "desugaredQualType": "int"},
+                        "inner": [cond_node],
+                    }
+                    skip_if = {
+                        "kind": "IfStmt",
+                        "hasElse": False,
+                        "inner": [neg_cond, {"kind": "GotoStmt", "label": skip_lbl}],
+                    }
+                    segments[-1][1].append(skip_if)
+                    then_branch = s["inner"][1]
+                    if then_branch.get("kind") == "CompoundStmt":
+                        _flatten_labels(then_branch.get("inner", []))
+                    else:
+                        _flatten_labels([then_branch])
+                    segments.append((skip_lbl, []))
                 else:
                     segments[-1][1].append(s)
 
@@ -1095,9 +1262,18 @@ class _FnLowerer:
 
             lines.extend(self._lower_stmts(lst, l_env, label_vars, "    ", ft))
 
-        # Emit entry segment
+        # Emit entry segment: pre-bind non-param locals to defaults when labels exist so
+        # forward `goto` jumping over a later `DeclStmt` still has every continuation arg in scope.
         entry_stmts = segments[0][1]
+        param_names = {p for p, _ in self.params}
         entry_env = {p: _lean_var_name(p) for p, _ in self.params}
+        if label_segs:
+            for v in sorted(self.var_types.keys()):
+                if v not in param_names:
+                    lv = _lean_var_name(v)
+                    vct = self.var_types[v]
+                    lines.append(f"  let {lv} : {vct.lean_type()} := {vct.lean_default()}")
+                    entry_env[v] = lv
         entry_ft: Optional[Callable[[Dict[str, str], str], List[str]]] = None
         if label_segs:
             first_lbl = label_segs[0][0]
@@ -1457,7 +1633,7 @@ def make_softfloat_f32_ref_spec(
         "div": (
             "f32_div",
             "SoftFloatF32Div",
-            [src_dir / "f32_div.c", src_dir / "s_approxRecip32_1.c", *common],
+            [src_dir / "f32_div.c", src_dir / "s_approxRecip32_1.c", src_dir / "s_approxRecip_1Ks.c", *common],
             (PortSpec("a", 32), PortSpec("b", 32), PortSpec("rm", 3)),
         ),
         "fma": (

@@ -390,8 +390,9 @@ class ModuleEmitter:
             out_vars = sorted(live_out[c_idx])
             prev_chunks = sorted(chunk_prev_deps[c_idx])
 
-            # Emit private live-out struct (no deriving overhead)
-            helper_lines.append(f"private structure {struct_name} where")
+            # Emit live-out struct (public so downstream proof modules can unfold chunk helpers,
+            # with no deriving overhead)
+            helper_lines.append(f"structure {struct_name} where")
             if not out_vars:
                 helper_lines.append("  _dummy : Unit := ()")
             else:
@@ -399,11 +400,11 @@ class ModuleEmitter:
                     helper_lines.append(f"  {v} : BitVec {var_width[v]}")
             helper_lines.append("")
 
-            # Emit private chunk evaluation helper with <= chunk_size let bindings
+            # Emit chunk evaluation helper with <= chunk_size let bindings
             params = ["(st : State)", "(inp : Input)"] + [
                 f"(_ch{k} : _Chunk_{prefix}_{k})" for k in prev_chunks
             ]
-            helper_lines.append(f"private def {fn_name} {' '.join(params)} : {struct_name} :=")
+            helper_lines.append(f"def {fn_name} {' '.join(params)} : {struct_name} :=")
             self._var_override = {
                 v: f"_ch{var_chunk[v]}.{v}"
                 for v, k in var_chunk.items()

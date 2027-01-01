@@ -341,8 +341,8 @@ def test_long_comb_chain_uses_bounded_let_chunking_and_elaborates(tmp_path: Path
         root_namespace="TheoremV.Test.DeepChainPkg",
     )
     mod_src = mod_paths[0].read_text(encoding="utf-8")
-    assert "private structure _Chunk_outputs_0" in mod_src
-    assert "private def _evalChunk_outputs_0" in mod_src
+    assert "structure _Chunk_outputs_0" in mod_src
+    assert "def _evalChunk_outputs_0" in mod_src
 
     if has_lake():
         res = subprocess.run(
