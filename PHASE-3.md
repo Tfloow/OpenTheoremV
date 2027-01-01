@@ -11,16 +11,21 @@ Every step in this guide is structured as a **vertical slice** with hard, machin
 
 ---
 
-## 1. Product & Preference Decisions Required Before Starting
+## 1. Locked Product, Policy & Architecture Decisions (D1–D9)
 
-Prototyping settled the technical choices in Section 2. The four policy/product choices below cannot be settled by experiment and require your decision before Step 3.0 begins:
+All policy/product choices (D1–D4) and Step 3.1/3.2 architectural decisions (D5–D9) are locked and reflected across Steps 3.0–3.8 below:
 
-| # | Decision | Options | Notes / Trade-offs |
+| # | Decision | Selected Option | Implementation Impact |
 | :--- | :--- | :--- | :--- |
-| **D1** | **Upstream source provenance & licensing** (`OpenXiangShan/fudian`, `ucb-bar/berkeley-softfloat-3`, `nvdla/hw`) | **(A) Fetch script + pinned SHAs** (gitignored cache under `benchmarks/phase3/.upstream/`, with pre-generated Fudian `.v` committed or fetched) <br> **(B) Git submodules** <br> **(C) Vendored minimal RTL/C++ snapshots** under `benchmarks/phase3/third_party/` | Licenses: Fudian (Mulan PSL v2), SoftFloat 3e (BSD-3-Clause), NVDLA (NVDLA Open Hardware License). Note: `OpenXiangShan/fudian` is Chisel/Mill and neither `java` nor `mill` is currently installed locally, so either install JDK+Mill or generate `.v` once and pin it. |
-| **D2** | **Live LLM token & wall-clock budget per benchmark** | **(A) Staged budget**: run `fadd` live first to calibrate cost, then approve budgets for `fmul` → `CMAC` → `fdiv` → `fma` <br> **(B) Fixed caps** (e.g., per-benchmark wall-clock & token cap) | In `paper.md` Table II, live proof runs consumed `2.39M` (`fadd`), `6.94M` (`fmul`), `9.31M` (`CMAC`), `12.42M` (`fdiv`), and `63.61M` (`fma`) tokens over `6h 48m`–`29h 39m`. |
-| **D3** | **`fma` local 14 GiB RAM policy** | **(A) Keep `fma` in local Phase 3 gate** (with RAM profiling at Step 3.7) <br> **(B) Explicitly defer `fma` proof search to a 32 GiB host** (per `reproduction-plan.md` §1) if Step 3.7 elaboration/proof RSS exceeds 14 GiB + 8 GiB swap | `paper.md` Table III shows `fma` produces `170,923` LoC of proof / `5,605` theorems (`48h` cap). Compilation, 3-way validation, and Speculated IR filtering can still be gated locally even if full proving moves to 32 GiB. |
-| **D4** | **External `Rtl2lean` Table II baseline** | **(A) Omit `Rtl2lean`** and document the omission in `AGENTS.md` alongside X-EPIC GalaxFV HEC (keeping only open-source `sby`+Z3, `w/o Speculated IR`, and flattened-vs.-hierarchical `fmul`) <br> **(B) Install PySlang + `Rtl2lean`** to reproduce that column | `Rtl2lean` requires external PySlang/frontend setup and failed on 5/6 benchmarks in Table II (`Lean syntax error`, `Build TO`, `Unsup.`). |
+| **D1** | **Upstream source provenance & licensing** | **Git submodules** (initialized in **Step 3.2**) | Pin `OpenXiangShan/fudian` (`e1bd4695ca7beb36a5ce7357e9527ad9e95b9ec1`), `ucb-bar/berkeley-softfloat-3` (`c7108fe3ed4138751b141840b1cc359af0f1d445`), and `nvdla/hw` (`8e06b1b9d85aab65b40d43d08eec5ea4681ff715`) as git submodules under `third_party/` (using sparse checkout guidance for `nvdla/hw` if desired) at the start of **Step 3.2** so Exit Gate 3.2 runs against real SoftFloat 3e. Track upstream licenses in `third_party/README.md`: Fudian (Mulan PSL v2), SoftFloat 3e (BSD-3-Clause), NVDLA (NVDLA Open Hardware License). |
+| **D2** | **Live LLM token & wall-clock budget per benchmark** | **`10M` tokens max initially** for `fadd` and `fmul` | Grounded in `paper.md` Table II (`fadd`: `2.39M`, `fmul`: `6.94M`). Enforce a configurable `--max-tokens` guard in `scripts/verify_phase3.py` defaulting to `10_000_000` for `fadd` and `fmul`; re-calibrate budgets for `CMAC` (`9.31M` in paper) and `fdiv` (`12.42M` in paper) after `fadd`/`fmul` complete. |
+| **D3** | **`fma` local 14 GiB RAM policy** | **Deferred to a separate follow-up step** | `fma` (`170,923` proof LoC / `5,605` theorems / `63.61M` tokens in `paper.md` Tables II–III) is moved out of the core Phase 3 exit gate into a standalone post-Phase 3 scale-proof step (**Step 3.7**, intended as the capstone proof that the tool scales on a 32 GiB host). Core Phase 3 completes `fadd`, `fmul`, `CMAC`, and `fdiv`. |
+| **D4** | **External `Rtl2lean` Table II baseline** | **Optional (not mandatory)** | Not required for Phase 3 sign-off. Document `Rtl2lean` omission in `AGENTS.md` when absent; optionally support running it via an explicit flag (`--include-rtl2lean`) if reproducing the full `paper.md` Table II column later. |
+| **D5** | **Native `diff_filter` execution (`agent/diff_filter.py`)** | **`lean --run` for `< 10k`, Lake-managed `lean_exe` for `>= 10k`** | Keeps fast `lake env lean --run` for small test batches (`< 10,000` samples) and uses a dedicated Lake `lean_exe` target for `>= 10,000` samples so Mathlib / `TheoremVPhase3` imports link cleanly with zero custom `leanc` flags. |
+| **D6** | **Preconditions (`Pre inp`) & `RefSpec` unification** | **Optional `precondition_lean` + `RefSpec` Protocol** | Single `precondition_lean: Optional[str]` on `TransactionProtocol` + optional Python input filter/generator for `diff_filter`, with one shared `format_theorem_binders` helper across `proof_audit.py`, `orchestrator.py`, and `llm_backend.py`. Both `PythonRefSpec` and `CRefSpec` implement a `RefSpec` Protocol (`translate_to_lean`, `eval_native`) so `orchestrator.py` and `bug_replay.py` never `isinstance`-branch. |
+| **D7** | **Variable-latency `handshake` wrapper (`FDIV`)** | **`Option Ref.Output` wrapper** | `DuvWrapper.eval : Ref.Input → Option Ref.Output` returns `some out` when `out_valid == 1#1` within `max_cycles`, else `none`; REF is lifted via `some (REF.eval inp)` so a single theorem `DUV.eval inp = some (REF.eval inp)` proves both bounded termination and value equivalence. |
+| **D8** | **C/C++-to-Lean lowering (`verification/c_ref_translator.py`)** | **Pure explicit `(val, flags)` + forward-DAG `let` continuations + multi-file call-graph bundle** | No `StateM` monad: `roundingMode` and `detectTininess` are read-only parameters, `flags : BitVec 5` is threaded explicitly in `(val, flags)` tuples so `simp`/`bv_decide` unfold cleanly. Forward `goto`/`label` DAGs lower to local `let` continuations in reverse topological order. Multi-file C bundles resolve the transitive call graph from `entry_c_fn` (handling `union ui32_f32`, `struct exp16_sig32`, inline headers, and `static const` lookup tables like `softfloat_countLeadingZeros8[256]`). |
+| **D9** | **Multi-library proof audit & prompts (`proof_audit.py`, `llm_backend.py`)** | **Generalized `TheoremVPhase3` support** | Generalize `LRAT_AXIOM_RE` in `verification/proof_audit.py` to allow `TheoremVPhase3.*` alongside `TheoremV.*`, parameterize `audit_all_proofs(..., lib_name="TheoremV")`, and parameterize canonical proof-dir paths in `agent/llm_backend.py` prompts. |
 
 ---
 
@@ -86,8 +91,9 @@ Tested with installed `clang 18.1.3` and `gcc 13.3.0`:
 - **Native SoftFloat 3e (`SPECIALIZE_TYPE=RISCV`) oracle:** `make SPECIALIZE_TYPE=RISCV -j4 softfloat.a` compiled in **`3.18s`**, **`57 MiB` RSS** (`532 KiB` static library) and verified all 5 smoke vectors (canonical qNaN `0x7fc00000` + `fflags=0x10`, `±0.0` under `RNE`/`RDN`, overflow `0x7f800000` + `OF|NX`).
 - **NVDLA C++ (`cmod/cmac/NV_NVDLA_cmac.h`):** The core int8 MAC kernel (`NvdlaMacCell::calculation_int8`) is ~100 lines using `sc_int<W>` (fixed-width signed integer template, directly isomorphic to signed `BitVec W`) and `uint64_t*` bitmasks. With a ~25-line C++ shim header for `sc_int<W>`, `clang -Xclang -ast-dump=json` parses it cleanly AND `g++` compiles it into a standalone native oracle without installing SystemC.
 
-**Recommendation:** Build **`verification/c_ref_translator.py`** on **`clang -Xclang -ast-dump=json`** (zero extra Python dependencies; exact C/C++ type resolution on all 451 implicit casts):
-- Lower SoftFloat global state (`softfloat_roundingMode`, `softfloat_detectTininess`, `softfloat_exceptionFlags`) into an explicit pure state record `SoftFloatState` (or `StateM SoftFloatState`), and lower forward-only `goto`/`label` blocks into local Lean `let`/helper continuations.
+**Recommendation:** Build **`verification/c_ref_translator.py`** on **`clang -Xclang -ast-dump=json`** (zero extra Python dependencies; exact C/C++ type resolution on all 451 implicit casts), per **Decision D8**:
+- Resolve the transitive multi-file C call graph reachable from `entry_c_fn` (handling `union ui32_f32`, `struct exp16_sig32`, inline headers, and `static const` lookup tables such as `softfloat_countLeadingZeros8[256]`).
+- Thread SoftFloat state purely and explicitly (read-only `rm`/`detectTininess` parameters + explicit `(val, flags : BitVec 5)` return tuples, no `StateM` monad) so `simp` and `bv_decide` unfold terms directly, and lower forward-only `goto`/`label` DAGs into local Lean `let` continuations in reverse topological order.
 - Lower `NvdlaMacCell::calculation_int8` bounded `for` loops and `sc_int<W>` operations into pure `BitVec W` `List.foldl` / `Fin.foldl` expressions.
 - Enforce a mandatory **native C/C++ binary ↔ Lean REF differential gate** on every translated model.
 
@@ -102,7 +108,7 @@ Measured on 100k and 1M `BitVec 32` samples (`BenchFilter.lean`):
 | **Mode A: `lean --run`** (current `agent/diff_filter.py`) | n/a | `0.78s` / `452 MiB` | `3.70s` / `452 MiB` |
 | **Mode B: `lean -c` + `leanc -O2`** (ahead-of-time native binary) | `0.06s` / `87 MiB` | **`< 0.01s`** / **`1.07 MiB`** | **`< 0.01s`** / **`1.08 MiB`** |
 
-**Recommendation:** Upgrade `agent/diff_filter.py` to compile filter harnesses natively (`lake env lean -c` + `leanc -O2`, or a `lake build` executable target) when `sample_count >= 10_000`. This achieves **>370× speedup** and **>400× lower runtime RAM**, making 1,000,000-sample IEEE-754 speculated-IR filtering (`paper.md` §IV-C) practical in seconds.
+**Recommendation:** Upgrade `agent/diff_filter.py` (per **Decision D5**) to keep `lake env lean --run` for `< 10_000` samples and compile filter harnesses via a Lake-managed `lean_exe` target when `sample_count >= 10_000` (so Mathlib and `TheoremVPhase3` imports link automatically with zero brittle `leanc` flags). This achieves **>370× speedup** and **>400× lower runtime RAM**, making 1,000,000-sample IEEE-754 speculated-IR filtering (`paper.md` §IV-C) practical in seconds.
 
 ---
 
@@ -125,7 +131,7 @@ Inspected `benchmarks/phase2/runs/20261230_104626_7634721a/verification_report.j
 
 ## 3. Step-by-Step Phase 3 Implementation Ladder
 
-Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Exit Gate**; commit atomically on branch `phase-3` (with a `CHANGELOG.md` entry in `<DD-MM-YYYY HH:MM>: ...` format per `AGENTS.md`) only after all gate checks pass.
+Follow Steps **3.0 → 3.6 → 3.8** strictly in order to complete core Phase 3 (`fadd`, `fmul`, `CMAC`, `fdiv`). **Step 3.7 (`fma`)** is deferred as a separate follow-up scale proof (per Decision D3). Every step ends with a **Hard Exit Gate**; commit atomically on branch `phase-3` (with a `CHANGELOG.md` entry in `<DD-MM-YYYY HH:MM>: ...` format per `AGENTS.md`) only after all gate checks pass.
 
 ---
 
@@ -151,39 +157,49 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 
 ### Step 3.1 — Isolated `lean-phase3/` Mathlib Workspace, Native Filter & Orchestrator Extensions
 
-**Goal:** Establish the Phase 3 Lean + Mathlib `v4.29.0` build environment, native-compiled differential filter, and generalized orchestrator contracts without slowing down Phase 0–2 CI.
+**Goal:** Establish the Phase 3 Lean + Mathlib `v4.29.0` build environment, native-compiled differential filter, and generalized orchestrator/audit/replay contracts without slowing down Phase 0–2 CI.
 
 **Files to add / modify:**
-- `lean-phase3/lean-toolchain` (`leanprover/lean4:v4.29.0`), `lean-phase3/lakefile.toml` (local path dep `../lean`, `mathlib @ v4.29.0`, library `TheoremVPhase3`), `lean-phase3/TheoremVPhase3/MathlibSmoke.lean` (a small `ring`/`omega`/`BitVec` smoke theorem with `#print axioms`).
-- `agent/diff_filter.py`: add `mode: Literal["auto", "interpret", "native"] = "auto"` that compiles harnesses via `lake env lean -c` + `leanc -O2` when `sample_count >= 10_000` (with fallback to `lean --run` for tiny tests), plus pluggable corpus generators (IEEE-754 corner cross-product + PRNG).
-- `agent/models.py` & `agent/orchestrator.py`:
-  - Introduce `RefSpec` protocol (`PythonRefSpec`, `CRefSpec`).
+- `lean-phase3/lean-toolchain` (`leanprover/lean4:v4.29.0`), `lean-phase3/lakefile.toml` (local path dep `../lean`, `mathlib @ v4.29.0`, library `TheoremVPhase3`, and a dedicated `lean_exe diff_filter` target per **Decision D5**), `lean-phase3/TheoremVPhase3/MathlibSmoke.lean` (a small `ring`/`omega`/`BitVec` smoke theorem with `#print axioms`).
+- `agent/diff_filter.py`:
+  - Add `mode: Literal["auto", "interpret", "native"] = "auto"` that keeps `lake env lean --run` for `< 10_000` samples and builds/runs via the Lake-managed `lean_exe` target when `sample_count >= 10_000` (per **Decision D5**).
+  - Add pluggable corpus generators (IEEE-754 corner cross-product + PRNG) and optional `input_filter: Optional[Callable[[Dict[str, int]], bool]]` so preconditioned tasks (`rm < 5#3`, CMAC INT8 config) never sample invalid inputs.
+- `agent/models.py`, `agent/orchestrator.py`, `verification/proof_audit.py`, `agent/llm_backend.py`, & `verification/bug_replay.py`:
+  - Introduce `RefSpec` Protocol (`translate_to_lean(out_lean) -> str`, `eval_native(inputs) -> Dict[str, int]`) implemented by both `PythonRefSpec` and `CRefSpec` (per **Decision D6**); update `orchestrator.py` and `bug_replay.py` to dispatch through `RefSpec` with zero `isinstance` branching.
   - Extend `TransactionProtocol` with `mode: Literal["combinational", "fixed_latency", "handshake"]`, `valid_in_port`, `ready_in_port`, `valid_out_port`, `ready_out_port`, `max_cycles`, and optional `precondition_lean: Optional[str]`.
-  - Update `_emit_composition_lean` and `verification/proof_audit.py` to support preconditioned theorems (`(hpre : Pre inp)`) and configurable `lean_dir` (`lean/` vs. `lean-phase3/`) + `build_time_gate_s`.
-- `tests/test_phase3_infra.py`: unit tests for native filter compilation (100k samples in < 2s), preconditioned composition audit, and handshake `DuvWrapper` generation.
+  - Implement `handshake` `DuvWrapper` generation using the **`Option Ref.Output` wrapper** (`some out` when `out_valid == 1#1` within `max_cycles`, else `none`, lifting REF to `some (REF.eval inp)` per **Decision D7**).
+  - Update `verification/proof_audit.py` (per **Decision D9**): generalize `LRAT_AXIOM_RE` to allow `TheoremVPhase3.*` alongside `TheoremV.*`, parameterize `audit_all_proofs(..., lib_name="TheoremV")` and `build_time_gate_s`, and add a single shared `format_theorem_binders` helper for optional preconditions (`(hpre : Pre inp)`).
+  - Update `_emit_composition_lean` (`agent/orchestrator.py`) and `build_prove_edge_prompt` / write-guard prompts (`agent/llm_backend.py`) to use `format_theorem_binders` and configurable `lean_dir` (`lean/` vs. `lean-phase3/`).
+- `tests/test_phase3_infra.py`: unit tests for native `lean_exe` filter compilation (100k samples in < 2s), `< 10k` `lean --run` path, `TheoremVPhase3` LRAT axiom auditing, preconditioned composition audit, `RefSpec` dispatch, and `Option Ref.Output` handshake `DuvWrapper` generation.
 
 **Hard Exit Gate 3.1:**
-1. `cd lean-phase3 && lake exe cache get Mathlib.Data.Int.Bitwise Mathlib.Tactic.Ring Mathlib.Tactic.Linarith && lake build TheoremVPhase3.MathlibSmoke` passes in **< 60s**, **< 3 GiB RSS**, and `verification/proof_audit.py` reports 0 `sorry`/custom axioms.
-2. Native `diff_filter` executes `100,000` samples in **< 2s** and catches an injected 1-in-50,000 mismatch.
+1. `cd lean-phase3 && lake exe cache get Mathlib.Data.Int.Bitwise Mathlib.Tactic.Ring Mathlib.Tactic.Linarith && lake build TheoremVPhase3.MathlibSmoke` passes in **< 60s**, **< 3 GiB RSS**, and `verification/proof_audit.py` (`lib_name="TheoremVPhase3"`) reports 0 `sorry`/custom axioms.
+2. Native `diff_filter` executes `100,000` samples in **< 2s** and catches an injected 1-in-50,000 mismatch; `< 10,000` samples continue using `lake env lean --run`.
 3. `uv run python scripts/check.py --require-lean` remains **< 30s** and unaffected by Mathlib.
 4. Update `AGENTS.md` (Mathlib row: enabled in `lean-phase3/` for Phase 3 while `lean/` stays core-only for Phases 0–2) and `CHANGELOG.md`.
 
 ---
 
-### Step 3.2 — C/C++-to-Lean Translator (`clang` JSON AST) & Native Oracle Harness
+### Step 3.2 — Upstream Submodules, C/C++-to-Lean Translator (`clang` JSON AST) & Native Oracle Harness
 
-**Goal:** Build and differentials-verify the C/C++-to-Lean translator for Berkeley SoftFloat 3e (`f32_*`) and NVDLA C++ (`NvdlaMacCell::calculation_int8`).
+**Goal:** Pin upstream benchmark/reference repositories as git submodules, then build and differentially verify the C/C++-to-Lean translator for Berkeley SoftFloat 3e (`f32_*`) and NVDLA C++ (`NvdlaMacCell::calculation_int8`).
 
 **Files to add / modify:**
-- `verification/c_ref_translator.py`:
-  - Runs `clang -fsyntax-only -Xclang -ast-dump=json` with target `-D`/`-I` flags.
-  - Lowers resolved C/C++ types (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`/`int32_t`/`int64_t`/`bool`/`sc_int<W>`) directly to `BitVec W` with explicit signed/unsigned extension/truncation derived from `ImplicitCastExpr` and `CStyleCastExpr`.
-  - Lowers SoftFloat global state (`softfloat_roundingMode`, `softfloat_detectTininess`, `softfloat_exceptionFlags`) into a pure `SoftFloatState` record threaded through `StateM SoftFloatState`.
-  - Lowers forward-only `GotoStmt`/`LabelStmt` DAGs into structured local Lean continuations.
+- Git submodules under `third_party/` (per **Decision D1**, moved here from Step 3.3 so Exit Gate 3.2 builds and translates real pinned SoftFloat 3e):
+  - `third_party/fudian` (`https://github.com/OpenXiangShan/fudian.git` @ `e1bd4695ca7beb36a5ce7357e9527ad9e95b9ec1`)
+  - `third_party/berkeley-softfloat-3` (`https://github.com/ucb-bar/berkeley-softfloat-3.git` @ `c7108fe3ed4138751b141840b1cc359af0f1d445`)
+  - `third_party/nvdla` (`https://github.com/nvdla/hw.git` @ `8e06b1b9d85aab65b40d43d08eec5ea4681ff715`)
+  - `third_party/README.md`: submodule init/update commands (including optional sparse checkout for `nvdla`) and license summary (Mulan PSL v2, BSD-3-Clause, NVDLA Open Hardware License).
+- `verification/c_ref_translator.py` (per **Decision D8**):
+  - Accepts a multi-file C/C++ bundle (`sources: Tuple[Path, ...]`, `entry_c_fn: str`, `defines`, `include_dirs`), parses each TU via `clang -fsyntax-only -Xclang -ast-dump=json`, indexes all `FunctionDecl`/`VarDecl`/`RecordDecl`, and emits the **transitive call-graph closure** reachable from `entry_c_fn` in topological order into one self-contained Lean REF module.
+  - Lowers resolved C/C++ types (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`/`int32_t`/`int64_t`/`bool`/`sc_int<W>`) directly to `BitVec W` with explicit signed/unsigned extension/truncation derived from `ImplicitCastExpr` and `CStyleCastExpr`, plus SoftFloat `union ui32_f32` bit-punning, `struct exp16_sig32` records, inline headers, and `static const` lookup tables (`softfloat_countLeadingZeros8[256]`).
+  - Threads SoftFloat state purely and explicitly: `rm : BitVec 3` and `detectTininess` as read-only parameters, `flags : BitVec 5` threaded explicitly in `(val, flags)` return tuples (no `StateM` monad).
+  - Lowers forward-only `GotoStmt`/`LabelStmt` DAGs into local Lean `let` continuations in reverse topological order.
   - Lowers bounded `for` loops and `sc_int<W>` expressions for NVDLA `calculation_int8`.
-- `verification/softfloat_oracle.py`: compiles pinned SoftFloat 3e (`SPECIALIZE_TYPE=RISCV`, `softfloat_detectTininess = softfloat_tininess_afterRounding`) into a fast C batch oracle binary (`stdin`/`stdout` hex vectors) and generates the deterministic **IEEE-754 corner-case matrix**:
+  - Defines `CRefSpec` implementing the Step 3.1 `RefSpec` Protocol (`translate_to_lean`, `eval_native`).
+- `verification/softfloat_oracle.py`: compiles pinned `third_party/berkeley-softfloat-3` (`SPECIALIZE_TYPE=RISCV`, `softfloat_detectTininess = softfloat_tininess_afterRounding`) into a cached native C batch oracle binary (`stdin`/`stdout` hex vectors) and generates the deterministic **IEEE-754 corner-case matrix**:
   - Cross-product of `{+0, -0, +min_sub, -min_sub, +max_sub, -max_sub, +min_norm, -min_norm, +1.0, -1.0, +max_norm, -max_norm, +inf, -inf, canonical_qNaN, non_canonical_qNaN, sNaN}` × all 5 RISC-V rounding modes (`0..4`) + `100,000` random/exponent-boundary vectors.
-- `tests/test_c_ref_translator.py`: unit tests covering implicit promotions, signed shifts, forward `goto`, `SoftFloatState` flag propagation, and `f32_add` native-vs.-Lean differential check.
+- `tests/test_c_ref_translator.py`: unit tests covering implicit promotions, signed shifts, forward `goto` continuations, `union`/`struct`/lookup-table lowering, explicit `(val, flags)` propagation, and `f32_add` native-vs.-Lean differential check.
 
 **Hard Exit Gate 3.2:**
 1. Translated `TheoremVPhase3.Ref.SoftFloatF32Add` builds cleanly with `lake build`.
@@ -194,11 +210,11 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 
 ### Step 3.3 — Vertical Slice #1: XiangShan Fudian `fadd` (End-to-End Pipeline Proof)
 
-**Goal:** Drive the smallest Tier-1 benchmark (`fadd`, 74 theorems in `paper.md` Table III) through the entire Phase 3 stack from real upstream RTL to kernel-checked equivalence proof and baselines.
+**Goal:** Drive the smallest Tier-1 benchmark (`fadd`, 74 theorems in `paper.md` Table III) through the entire Phase 3 stack from real upstream RTL (`third_party/fudian`, pinned in Step 3.2) to kernel-checked equivalence proof and baselines.
 
 **Files to add / modify:**
-- `benchmarks/phase3/sources.json` + `scripts/fetch_phase3_sources.py` (per Decision D1): pins exact SHAs and generates/fetches Fudian `FADD(8,24)` Verilog (`FADD.v`).
-- `benchmarks/phase3/fudian_fadd.py`: defines `VerificationTask` for `FADD(8,24)` (`a, b : BitVec 32`, `rm : BitVec 3`, `precondition: rm < 5#3` → `result : BitVec 32`, `fflags : BitVec 5`).
+- `benchmarks/phase3/generated_rtl/FADD.v`: generated once from `third_party/fudian` (`mill -i fudian.tests.runMain fudian.Generator --fu FADD --ftype 32`) since `java`/`mill` are not installed locally by default.
+- `benchmarks/phase3/fudian_fadd.py`: defines `VerificationTask` for `FADD(8,24)` (`a, b : BitVec 32`, `rm : BitVec 3`, `precondition: rm < 5#3` → `result : BitVec 32`, `fflags : BitVec 5`), with default live token cap **`max_tokens = 10_000_000`** (Decision D2).
 - `lean-phase3/TheoremVPhase3/Generated/FudianFadd/` (multi-file compiled RTL), `lean-phase3/TheoremVPhase3/Ref/SoftFloatF32Add.lean`, `lean-phase3/TheoremVPhase3/Proofs/FudianFadd/`.
 - `verification/fudian_cocotb_oracle.py`: three-way cocotb + Verilator validator checking `(a) RTL ↔ Lean DUV`, `(b) Native SoftFloat ↔ Lean REF`, `(c) RTL ↔ Native SoftFloat`.
 
@@ -208,7 +224,7 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
    - `FADD.v` (cocotb + Verilator) ↔ Lean DUV: ≥ `10,000` post-reset cycles (including IEEE-754 corners).
    - Native SoftFloat 3e ↔ Lean REF: corner matrix + `100,000` random vectors.
    - `FADD.v` ↔ Native SoftFloat 3e: corner matrix + `10,000` random vectors (confirms exact rounding-mode encoding, canonical NaN `0x7fc00000`, and `fflags` bit order `[NV, DZ, OF, UF, NX]`).
-3. **Kernel-checked proof:** `lake build TheoremVPhase3.Proofs.FudianFadd.EndToEnd` exits 0; `verification/proof_audit.py` passes with 0 `sorry`/admit/custom axioms and clean `#print axioms`.
+3. **Kernel-checked proof:** `lake build TheoremVPhase3.Proofs.FudianFadd.EndToEnd` exits 0 within the **`10M` token cap** (Decision D2); `verification/proof_audit.py` passes with 0 `sorry`/admit/custom axioms and clean `#print axioms`.
 4. **Baselines recorded:** `sby`+Z3 and `Ours w/o Speculated IR` metrics saved under `benchmarks/phase3/runs/`.
 5. `scripts/check.py --require-lean` + `sphinx-build -W` green.
 
@@ -225,7 +241,7 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 
 **Hard Exit Gate 3.4:**
 1. **Three-way differential gate** passes with 0 mismatches (`FMUL.v` ↔ Lean DUV ≥ 10k cycles; Native SoftFloat `f32_mul` ↔ Lean REF on corner matrix + 100k vectors; `FMUL.v` ↔ Native SoftFloat).
-2. **Kernel-checked proof:** `TheoremVPhase3.Proofs.FudianFmul.EndToEnd` passes `lake build` and `verification/proof_audit.py` (0 `sorry`, clean axioms).
+2. **Kernel-checked proof:** `TheoremVPhase3.Proofs.FudianFmul.EndToEnd` passes `lake build` and `verification/proof_audit.py` (0 `sorry`, clean axioms) within the initial **`10M` token cap** (Decision D2; re-calibrate budgets for `CMAC` and `fdiv` afterward).
 3. **Ablations recorded:** (a) `sby`+Z3, (b) `Ours w/o Speculated IR`, and (c) **hierarchical vs. flattened `fmul`** (comparing wall time, proof LoC, theorem count, Lean build time, peak RSS, and tokens).
 4. `scripts/check.py --require-lean` green.
 
@@ -256,7 +272,7 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 
 **Files to add / modify:**
 - `lean-phase3/TheoremVPhase3/Ref/SoftFloatF32Div.lean` (auto-translated from `f32_div.c`).
-- `benchmarks/phase3/fudian_fdiv.py`: uses Step 3.1's `handshake` `TransactionProtocol` (stepping until `out_valid == 1#1` within `max_cycles = 25`, verifying termination/boundedness alongside value equivalence).
+- `benchmarks/phase3/fudian_fdiv.py`: uses Step 3.1's `handshake` `TransactionProtocol` (`Option Ref.Output` wrapper per **Decision D7**, stepping until `out_valid == 1#1` within `max_cycles = 25`, proving `DUV.eval inp = some (REF.eval inp)` for bounded termination and value equivalence in one theorem).
 - `lean-phase3/TheoremVPhase3/Generated/FudianFdiv/` and `lean-phase3/TheoremVPhase3/Proofs/FudianFdiv/`.
 
 **Hard Exit Gate 3.6:**
@@ -267,21 +283,21 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 
 ---
 
-### Step 3.7 — Vertical Slice #5: XiangShan Fudian `fma` (`FCMA`) & 1M-Sample Filter Gate
+### Step 3.7 — (Deferred Follow-Up) XiangShan Fudian `fma` (`FCMA`) Scale Proof
 
-**Goal:** Compile, 3-way validate, and (subject to Decision D3 and measured RAM envelope) prove `FCMA(8,24)` against SoftFloat 3e `f32_mulAdd` using `paper.md` Fig. 1's IEEE-754 FMA Speculated IR decomposition and **1,000,000-sample** native differential filtering.
+> **Deferred per Decision D3:** Not part of the core Phase 3 exit gate. Execute as a standalone capstone step once Steps 3.0–3.6 and 3.8 pass (recommended on a 32 GiB host, per `reproduction-plan.md` §1, since `paper.md` Tables II–III report `170,923` proof LoC / `5,605` theorems / `63.61M` tokens).
+
+**Goal:** Compile, 3-way validate, and prove `FCMA(8,24)` against SoftFloat 3e `f32_mulAdd` using `paper.md` Fig. 1's IEEE-754 FMA Speculated IR decomposition and **1,000,000-sample** native differential filtering.
 
 **Files to add / modify:**
 - `lean-phase3/TheoremVPhase3/Ref/SoftFloatF32MulAdd.lean` (auto-translated from `f32_mulAdd.c` + `s_mulAddF32.c`).
 - `benchmarks/phase3/fudian_fma.py`: sets `filter_samples = 1_000_000` (using Step 3.1's native compiled filter to catch exact-subnormal underflow and `0 × ∞ + NaN` edge cases as in `paper.md` §IV-C(b)).
 - `lean-phase3/TheoremVPhase3/Generated/FudianFma/` and `lean-phase3/TheoremVPhase3/Proofs/FudianFma/`.
 
-**Hard Exit Gate 3.7:**
+**Exit Gate 3.7 (Standalone Follow-Up):**
 1. **Three-way differential gate** passes with 0 mismatches (`FCMA.v` ↔ Lean DUV ≥ 10k cycles; Native SoftFloat `f32_mulAdd` ↔ Lean REF on ternary IEEE-754 corner matrix + `1,000,000` random vectors; `FCMA.v` ↔ Native SoftFloat).
 2. **RAM & build profile recorded:** `/usr/bin/time -v` peak RSS and wall time for DUV compilation, 1M-sample filtering, and edge proving.
-3. **Proof gate (per Decision D3):**
-   - If local RAM suffices: `TheoremVPhase3.Proofs.FudianFma.EndToEnd` passes `lake build` and `verification/proof_audit.py` (0 `sorry`, clean axioms), plus `sby`+Z3 and `Ours w/o Speculated IR` ablations.
-   - If local RSS exceeds 14 GiB + 8 GiB swap: record exact RSS/OOM telemetry in `benchmarks/phase3/verification_report.md`, log the hardware handoff in `AGENTS.md` and `reproduction-plan.md`, and run `fma` proving on the 32 GiB host.
+3. **Proof gate:** `TheoremVPhase3.Proofs.FudianFma.EndToEnd` passes `lake build` and `verification/proof_audit.py` (0 `sorry`, clean axioms), plus `sby`+Z3 and `Ours w/o Speculated IR` ablations.
 
 ---
 
@@ -290,8 +306,8 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 **Goal:** Unify all Tier-1 benchmarks and ablations under a single reproducible CLI entrypoint and synchronize all repository documentation and CI checks.
 
 **Files to add / modify:**
-- `scripts/verify_phase3.py`: single-command runner supporting `--benchmarks fadd,fmul,cmac,fdiv,fma`, `--backend scripted|agy|agy-sdk|agy-cli`, `--ablations`, writing `benchmarks/phase3/verification_report.{json,md}` with all `paper.md` Table II & Table III columns (`DUV LoC`, `REF LoC`, `Proof LoC`, `Theorems`, `Active Time`, `Lean Build Time`, `Peak RSS`, `Tokens`, `sby`+Z3, `w/o Speculated IR`, `fmul` flattened vs. hierarchical).
-- `AGENTS.md`: update the Known Divergences table (mark Mathlib and C/C++ REF translator as implemented for Phase 3; document any new divergences such as `Rtl2lean` omission per Decision D4, `sc_int<W>` shim, or `fma` host deferral).
+- `scripts/verify_phase3.py`: single-command runner supporting `--benchmarks fadd,fmul,cmac,fdiv` (plus optional `fma` once Step 3.7 begins), `--backend scripted|agy|agy-sdk|agy-cli`, `--max-tokens` (default `10_000_000` for `fadd`/`fmul` per Decision D2), `--ablations`, and optional `--include-rtl2lean` (per Decision D4), writing `benchmarks/phase3/verification_report.{json,md}` with all `paper.md` Table II & Table III columns (`DUV LoC`, `REF LoC`, `Proof LoC`, `Theorems`, `Active Time`, `Lean Build Time`, `Peak RSS`, `Tokens`, `sby`+Z3, `w/o Speculated IR`, `fmul` flattened vs. hierarchical).
+- `AGENTS.md`: update the Known Divergences table (mark Mathlib and C/C++ REF translator as implemented for Phase 3; note `fma` deferred to follow-up Step 3.7, `Rtl2lean` as optional per Decision D4, git submodules under `third_party/`, and any `sc_int<W>` shim).
 - `README.md`, `reproduction-plan.md`, `CHANGELOG.md`, `docs/architecture/{index,compiler,verification,agent}.rst`, `docs/lean/index.rst`: update architecture diagrams, entrypoints, and limitations.
 - `.github/workflows/docs.yml`: add `tests/test_docs_index.py` to `paths` filter (fixing minor gap found at `7a884b2`).
 
@@ -311,5 +327,6 @@ Follow Steps **3.0 → 3.8** strictly in order. Every step ends with a **Hard Ex
 | C/C++ golden references (SoftFloat 3e, NVDLA C++) | Planned for Phase 3 | **Resolved** via `clang` JSON AST translator (`verification/c_ref_translator.py`) + native oracle gate |
 | `$mem_v2` memory cell lowering | Deferred to Phases 3–4 | Implement in Step 3.0 if required by Fudian RTL; otherwise keep deferred to Phase 4 (`PicoRV32`/`RIDECORE`) |
 | Commercial HEC (`X-EPIC GalaxFV`) | Replaced by `sby` + Z3 | Remains open-source `sby` + Z3 (zero proprietary EDA) |
-| `Rtl2lean` Table II baseline | Not yet evaluated | Per Decision **D4** (implement or document omission in `AGENTS.md`) |
+| `Rtl2lean` Table II baseline | Not yet evaluated | **Optional** (not mandatory, per Decision **D4**; document omission in `AGENTS.md` when not run) |
+| XiangShan Fudian `fma` | Planned for Phase 3 | **Deferred** to standalone follow-up Step 3.7 (per Decision **D3**, 32 GiB scale proof) |
 | Two-phase clocking | Deferred to Phase 4 | Remains deferred to Phase 4 (`RIDECORE` falling-edge branch predictor) |
