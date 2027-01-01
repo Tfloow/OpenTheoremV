@@ -14,6 +14,7 @@ lean-phase3/.lake/
 # Simulation / EDA build artifacts
 sim_build*/
 obj_dir/
+third_party/.build/
 *.vcd
 *.fst
 *.ghw

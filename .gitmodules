@@ -1,0 +1,9 @@
+[submodule "third_party/fudian"]
+	path = third_party/fudian
+	url = https://github.com/OpenXiangShan/fudian.git
+[submodule "third_party/berkeley-softfloat-3"]
+	path = third_party/berkeley-softfloat-3
+	url = https://github.com/ucb-bar/berkeley-softfloat-3.git
+[submodule "third_party/nvdla"]
+	path = third_party/nvdla
+	url = https://github.com/nvdla/hw.git

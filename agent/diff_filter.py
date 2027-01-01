@@ -221,15 +221,16 @@ def _run_native_diff_filter(
     timeout_s: float,
 ) -> subprocess.CompletedProcess[str]:
     """Compile and execute `diff_filter` via the Lake-managed `lean_exe diff_filter` target (Decision D5)."""
-    main_file = lean_dir / "DiffFilterMain.lean"
-    bin_path = lean_dir / ".lake" / "build" / "bin" / "diff_filter"
+    lean_root = Path(lean_dir).resolve()
+    main_file = lean_root / "DiffFilterMain.lean"
+    bin_path = lean_root / ".lake" / "build" / "bin" / "diff_filter"
     with _NATIVE_FILTER_LOCK:
         prior = main_file.read_text(encoding="utf-8") if main_file.exists() else None
         try:
             main_file.write_text(script_code, encoding="utf-8")
             build_proc = subprocess.run(
                 ["lake", "build", "diff_filter"],
-                cwd=lean_dir,
+                cwd=lean_root,
                 env=lean_env(),
                 capture_output=True,
                 text=True,
@@ -239,7 +240,7 @@ def _run_native_diff_filter(
                 return build_proc
             return subprocess.run(
                 [str(bin_path), str(in_file), str(out_file)],
-                cwd=lean_dir,
+                cwd=lean_root,
                 env=lean_env(),
                 capture_output=True,
                 text=True,
