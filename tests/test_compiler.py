@@ -252,7 +252,23 @@ def test_emit_design_lean_package_and_on_demand_port_outs(tmp_path: Path):
     assert "def out_y2 " in top_all_src
 
 
-def test_large_struct_skips_repr_decidable_eq_and_elaborates_fast(tmp_path: Path):
+@pytest.fixture(scope="module")
+def built_theoremv_runtime() -> None:
+    """Ensure `TheoremV.Runtime` is built before standalone `lake env lean` checks."""
+    if not has_lake():
+        return
+    res = subprocess.run(
+        ["lake", "build", "TheoremV.Runtime"],
+        cwd=REPO_ROOT / "lean",
+        env=lean_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, f"lake build TheoremV.Runtime failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_large_struct_skips_repr_decidable_eq_and_elaborates_fast(tmp_path: Path, built_theoremv_runtime: None):
     """Structs with > 32 fields (and parent States wrapping them) derive `Inhabited` only."""
     n_regs = 40
     reg_decls = "\n".join(f"  reg [7:0] r{i};" for i in range(n_regs))
@@ -301,7 +317,7 @@ def test_large_struct_skips_repr_decidable_eq_and_elaborates_fast(tmp_path: Path
         assert elapsed < 15.0, f"Large-struct elaboration too slow: {elapsed:.2f}s"
 
 
-def test_long_comb_chain_uses_bounded_let_chunking_and_elaborates(tmp_path: Path):
+def test_long_comb_chain_uses_bounded_let_chunking_and_elaborates(tmp_path: Path, built_theoremv_runtime: None):
     """Combinational cones > `max_let_chunk` split into bounded helper defs and elaborate cleanly."""
     n_stages = 150
     wires = "\n".join(f"  wire [7:0] w{i};" for i in range(n_stages + 1))
