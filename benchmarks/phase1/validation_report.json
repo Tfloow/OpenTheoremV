@@ -1,17 +1,244 @@
 {
   "proof_status": "PASS",
-  "active_wall_clock_s": 66.096,
+  "active_wall_clock_s": 105.287,
   "ir_iterations": 0,
   "llm_tokens": 0,
   "phase0": {
     "passed": true,
     "returncode": 0,
     "audit_returncode": 0,
-    "lake_build_s": 0.31,
+    "lake_build_s": 2.08,
     "build_time_gate_s": 15.0,
-    "proof_loc": 23,
-    "theorem_count": 3,
+    "proof_files": [
+      {
+        "file": "TheoremV/Proofs/RestoringDiv/Edge_DUV_to_IR1.lean",
+        "module": "TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.176,
+        "proof_loc": 15,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/RestoringDiv/Edge_IR1_to_REF.lean",
+        "module": "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.155,
+        "proof_loc": 45,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/RestoringDiv/EndToEnd.lean",
+        "module": "TheoremV.Proofs.RestoringDiv.EndToEnd",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.155,
+        "proof_loc": 16,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMul/Edge_DUV_to_IR1.lean",
+        "module": "TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.16,
+        "proof_loc": 15,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMul/Edge_IR1_to_REF.lean",
+        "module": "TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.161,
+        "proof_loc": 19,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMul/EndToEnd.lean",
+        "module": "TheoremV.Proofs.ShiftAddMul.EndToEnd",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.159,
+        "proof_loc": 16,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMulBuggy/Edge_DUV_to_IR1.lean",
+        "module": "TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.158,
+        "proof_loc": 15,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMulBuggy/Edge_IR1_to_REF.lean",
+        "module": "TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.163,
+        "proof_loc": 19,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMulBuggy/EndToEnd.lean",
+        "module": "TheoremV.Proofs.ShiftAddMulBuggy.EndToEnd",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.162,
+        "proof_loc": 16,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMulVhdl/Edge_DUV_to_IR1.lean",
+        "module": "TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.156,
+        "proof_loc": 15,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMulVhdl/Edge_IR1_to_REF.lean",
+        "module": "TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.159,
+        "proof_loc": 19,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/Proofs/ShiftAddMulVhdl/EndToEnd.lean",
+        "module": "TheoremV.Proofs.ShiftAddMulVhdl.EndToEnd",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.162,
+        "proof_loc": 16,
+        "theorem_count": 1,
+        "audited_count": 1,
+        "disallowed_axioms": {}
+      },
+      {
+        "file": "TheoremV/SmokeTest.lean",
+        "module": "TheoremV.SmokeTest",
+        "build_returncode": 0,
+        "audit_returncode": 0,
+        "lake_build_s": 0.154,
+        "proof_loc": 23,
+        "theorem_count": 3,
+        "audited_count": 3,
+        "disallowed_axioms": {}
+      }
+    ],
+    "proof_loc": 249,
+    "theorem_count": 15,
     "audited_theorems": {
+      "TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1.duv_eq_ir1": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9"
+      ],
+      "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_11",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_16",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_21",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.RestoringDiv.EndToEnd.duv_equiv_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_11",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_16",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_21",
+        "TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1.duv_eq_ir1": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9"
+      ],
+      "TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF.ir1_eq_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.ShiftAddMul.EndToEnd.duv_equiv_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9",
+        "TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9"
+      ],
+      "TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF.ir1_eq_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.ShiftAddMulBuggy.EndToEnd.duv_equiv_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9",
+        "TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1.duv_eq_ir1": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9"
+      ],
+      "TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF.ir1_eq_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
+      "TheoremV.Proofs.ShiftAddMulVhdl.EndToEnd.duv_equiv_ref": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9",
+        "TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6"
+      ],
       "TheoremV.SmokeTest.add32_comm": [
         "propext"
       ],
@@ -19,7 +246,7 @@
         "propext",
         "Classical.choice",
         "Quot.sound",
-        "and_or_add_identity._native.bv_decide.ax_1_5"
+        "TheoremV.SmokeTest.and_or_add_identity._native.bv_decide.ax_1_5"
       ],
       "TheoremV.SmokeTest.mux_xor_cancel": [
         "propext",
@@ -28,7 +255,7 @@
     },
     "disallowed_axioms": {},
     "forbidden_source_hits": [],
-    "stdout": "'TheoremV.SmokeTest.add32_comm' depends on axioms: [propext]\n'TheoremV.SmokeTest.and_or_add_identity' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n and_or_add_identity._native.bv_decide.ax_1_5]\n'TheoremV.SmokeTest.mux_xor_cancel' depends on axioms: [propext, Quot.sound]",
+    "stdout": "'TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1.duv_eq_ir1' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9]\nTheoremV/Proofs/RestoringDiv/Edge_IR1_to_REF.lean:23:12: warning: This simp argument is unused:\n  h_zero\n\nHint: Omit it from the simp argument list.\n  simp [h_z\u0335e\u0335r\u0335o\u0335,\u0335 \u0335h\u0335_\u0335id]\n\nNote: This linter can be disabled with `set_option linter.unusedSimpArgs false`\n'TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_11,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_16,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_21,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.RestoringDiv.EndToEnd.duv_equiv_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.RestoringDiv.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_11,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_16,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_21,\n TheoremV.Proofs.RestoringDiv.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1.duv_eq_ir1' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9]\n'TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF.ir1_eq_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.ShiftAddMul.EndToEnd.duv_equiv_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMul.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9,\n TheoremV.Proofs.ShiftAddMul.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9]\n'TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF.ir1_eq_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.ShiftAddMulBuggy.EndToEnd.duv_equiv_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9,\n TheoremV.Proofs.ShiftAddMulBuggy.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1.duv_eq_ir1' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9]\n'TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF.ir1_eq_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.Proofs.ShiftAddMulVhdl.EndToEnd.duv_equiv_ref' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.Proofs.ShiftAddMulVhdl.Edge_DUV_to_IR1.duv_eq_ir1._native.bv_decide.ax_1_9,\n TheoremV.Proofs.ShiftAddMulVhdl.Edge_IR1_to_REF.ir1_eq_ref._native.bv_decide.ax_1_6]\n'TheoremV.SmokeTest.add32_comm' depends on axioms: [propext]\n'TheoremV.SmokeTest.and_or_add_identity' depends on axioms: [propext,\n Classical.choice,\n Quot.sound,\n TheoremV.SmokeTest.and_or_add_identity._native.bv_decide.ax_1_5]\n'TheoremV.SmokeTest.mux_xor_cancel' depends on axioms: [propext, Quot.sound]",
     "stderr": ""
   },
   "phase1": [
@@ -44,10 +271,10 @@
       "modules_preserved": [
         "alu32"
       ],
-      "compile_s": 0.079,
-      "lean_build_s": 2.674,
-      "lean_exec_s": 1.42,
-      "sim_exec_s": 15.791,
+      "compile_s": 0.078,
+      "lean_build_s": 0.961,
+      "lean_exec_s": 0.555,
+      "sim_exec_s": 7.401,
       "lean_file": "lean/TheoremV/Generated/Alu32.lean"
     },
     {
@@ -62,10 +289,10 @@
       "modules_preserved": [
         "acc_fsm"
       ],
-      "compile_s": 0.043,
-      "lean_build_s": 2.061,
-      "lean_exec_s": 1.109,
-      "sim_exec_s": 15.747,
+      "compile_s": 0.021,
+      "lean_build_s": 0.771,
+      "lean_exec_s": 0.531,
+      "sim_exec_s": 6.073,
       "lean_file": "lean/TheoremV/Generated/Acc_fsm.lean"
     },
     {
@@ -81,10 +308,10 @@
         "const_adder",
         "false_loop_hier"
       ],
-      "compile_s": 0.029,
-      "lean_build_s": 1.74,
-      "lean_exec_s": 0.929,
-      "sim_exec_s": 14.18,
+      "compile_s": 0.02,
+      "lean_build_s": 0.881,
+      "lean_exec_s": 0.465,
+      "sim_exec_s": 6.65,
       "lean_file": "lean/TheoremV/Generated/False_loop_hier.lean"
     },
     {
@@ -99,10 +326,10 @@
       "modules_preserved": [
         "mac_vhdl"
       ],
-      "compile_s": 0.094,
-      "lean_build_s": 1.441,
-      "lean_exec_s": 0.922,
-      "sim_exec_s": 3.514,
+      "compile_s": 0.066,
+      "lean_build_s": 0.677,
+      "lean_exec_s": 0.456,
+      "sim_exec_s": 1.212,
       "lean_file": "lean/TheoremV/Generated/Mac_vhdl.lean"
     }
   ],

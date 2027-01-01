@@ -12,13 +12,13 @@ First, reproduce the paper's pipeline and benchmark results (XiangShan Fudian FP
 | :--- | :--- | :--- | :--- |
 | Verilog and SystemVerilog frontend | Yosys and RTLIL ([p. 5](https://www.alphaxiv.org/pdf/2611.36857?page=5)) | Yosys (`read_verilog -sv` to word-level RTLIL/JSON) | Installed (`0.63+129`) |
 | VHDL frontend | Extension for user RTL | GHDL (`ghdl --synth --out=verilog`) into Yosys RTLIL | Installed (`GHDL 4.1.0`) |
-| Theorem prover and kernel | Lean `v4.29.0`, Mathlib, and LRAT ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | Lean 4 (`elan` and `lake`) with `bv_decide` (cached Mathlib deferred to Phases 2 to 3, see `AGENTS.md`) | Installed (`Lean 4.29.0`) |
+| Theorem prover and kernel | Lean `v4.29.0`, Mathlib, and LRAT ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | Lean 4 (`elan` and `lake`) with `bv_decide` (cached Mathlib deferred to Phase 3, see `AGENTS.md`) | Installed (`Lean 4.29.0`) |
 | Simulation and testbench | Verilog simulator ([p. 4](https://www.alphaxiv.org/pdf/2611.36857?page=4), [p. 8](https://www.alphaxiv.org/pdf/2611.36857?page=8)) | cocotb and Verilator for Python golden references and bug replay | Installed (`cocotb 2.1.0`, `Verilator 5.045`) |
 | Model-checking baseline | SymbiYosys and HEC ([p. 2](https://www.alphaxiv.org/pdf/2611.36857?page=2), [p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | SymbiYosys (`sby`) and Z3 | Installed (`sby v0.72`, `Z3 4.8.12`) |
 | Reference translation | C/C++ to Lean and Sail to Lean ([p. 6](https://www.alphaxiv.org/pdf/2611.36857?page=6)) | Python AST reference translator (Python and C/C++) and Sail Lean 4 backend | Built in Phase 2 and Phases 3 to 4 |
-| Agentic orchestration | Main agent and parallel subagents ([p. 5](https://www.alphaxiv.org/pdf/2611.36857?page=5)) | Python runner (`uv` and Python 3.12) with two Antigravity backends: `google-antigravity` SDK and `agy` CLI fallback (`gemini-4-neon` planner, `gemini-helium` parallel provers) | Installed (`Python 3.12.3`, `uv 0.10.10`, `google-antigravity`, `agy`) |
+| Agentic orchestration | Main agent and parallel subagents ([p. 5](https://www.alphaxiv.org/pdf/2611.36857?page=5)) | Python runner (`uv` and Python >=3.13) with two Antigravity backends: `google-antigravity` SDK and `agy` CLI fallback (`gemini-4-neon` planner, `gemini-helium` parallel provers) | Installed (`Python 3.13.12` via `uv`, `uv 0.10.10`, `google-antigravity`, `agy`) |
 
-The local machine has 16 CPU cores, 14 GiB usable RAM (about 12 GiB available), and 8 GiB swap. That covers Phases 0 to 2 and Tier-1 paper benchmarks (`fadd`, `fmul`, `fdiv`, `CMAC`). Heavier runs (`fma`, `PicoRV32`, `RIDECORE`) can move to a 32 GiB machine later.
+The local machine has 16 CPU cores, 14 GiB usable RAM (about 11 GiB available), and 8 GiB swap. That covers Phases 0 to 2 and Tier-1 paper benchmarks (`fadd`, `fmul`, `fdiv`, `CMAC`). Heavier runs (`fma`, `PicoRV32`, `RIDECORE`) can move to a 32 GiB machine later.
 
 ---
 
@@ -89,7 +89,7 @@ flowchart TD
 ## 4. Milestones and exit criteria for Phases 0 to 2
 
 ### Phase 0. Environment and Lean 4 runtime bootstrap
-- **M0.1, Toolchain setup.** Install `elan` and Lean `v4.29.0` (cached Mathlib via `lake exe cache get` is deferred to Phases 2 to 3 per `AGENTS.md`). Initialize the `lean/` lake workspace and the Python `uv` environment with `cocotb 2.1.0`.
+- **M0.1, Toolchain setup.** Install `elan` and Lean `v4.29.0` (cached Mathlib via `lake exe cache get` is deferred to Phase 3 per `AGENTS.md`). Initialize the `lean/` lake workspace and the Python `uv` environment with `cocotb 2.1.0`.
 - **M0.2, Lean RTL runtime and `bv_decide` smoke test.** Write the core Lean 4 `BitVec` helper functions (signed and unsigned arithmetic, shifts, muxes, slice and concat, and memory arrays). Verify a 32-bit arithmetic identity with `bv_decide` and `#print axioms`.
   - Exit gate. `lake build` finishes in under 15 seconds with zero `sorry` and clean axioms. `yosys`, `ghdl`, `verilator`, and `cocotb` pass a combined smoke script.
 
