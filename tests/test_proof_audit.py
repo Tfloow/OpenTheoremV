@@ -228,3 +228,26 @@ def test_is_allowed_axiom_accepts_private_bv_decide_dagger():
     )
     assert not is_allowed_axiom("sorryAx")
     assert not is_allowed_axiom("TheoremVPhase3.Fake.customAx\u271d")
+
+
+def test_lean_workspaces_single_source_and_phase3_forbidden_token_scan(tmp_path: Path):
+    """Real past drift: scripts/check.py only scanned lean/TheoremV, skipping lean-phase3/."""
+    import pytest
+
+    from verification.proof_audit import lean_dir_for_lib, scan_all_workspaces_forbidden_tokens
+
+    assert lean_dir_for_lib("TheoremV") == "lean"
+    assert lean_dir_for_lib("TheoremVPhase3") == "lean-phase3"
+    with pytest.raises(ValueError, match="Unknown Lean library"):
+        lean_dir_for_lib("TheoremVUnknown")
+
+    bad_phase3 = tmp_path / "lean-phase3" / "TheoremVPhase3" / "Proofs" / "Bad.lean"
+    bad_phase3.parent.mkdir(parents=True)
+    bad_phase3.write_text("theorem cheat : True := by sorry\n", encoding="utf-8")
+
+    hits = scan_all_workspaces_forbidden_tokens(tmp_path)
+    assert len(hits) == 1
+    assert "lean-phase3/TheoremVPhase3/Proofs/Bad.lean:1" in hits[0]
+    assert "sorry" in hits[0]
+
+    assert scan_all_workspaces_forbidden_tokens(REPO_ROOT) == []
