@@ -45,9 +45,9 @@ from agent.llm_backend import (
     TokenUsage,
     build_diagnose_and_patch_prompt,
     build_propose_ir_prompt,
-    build_prove_edge_prompt,
+    build_prove_edge_prompt_for_task,
     build_prover_json_schema,
-    build_revise_ir_prompt,
+    build_revise_ir_prompt_for_task,
     build_subdivide_edge_prompt,
     find_revisable_ir,
     insert_subdivided_ir,
@@ -597,15 +597,12 @@ class _AGYCLISession:
         target = find_revisable_ir(chain, failed_edge)
         if target is None:
             return chain, TokenUsage()
-        proofs_dir_hint = (
-            f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
-        )
-        prompt = build_revise_ir_prompt(
+        prompt = build_revise_ir_prompt_for_task(
+            task,
             target,
             feedback,
             mention_check_tool=False,
             forbid_canonical_writes=True,
-            proofs_dir_hint=proofs_dir_hint,
         )
         action = f"revise_ir({target.node_id})"
         model_slug = normalize_cli_model(self._config.planner_model, effort=self._config.effort)
@@ -710,23 +707,16 @@ class _AGYCLISession:
         attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
         operand_ports = task.protocol.operand_ports
-        operand_names = [p.name for p in operand_ports]
-        proofs_dir_hint = (
-            f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
-        )
-        prompt = build_prove_edge_prompt(
+        prompt = build_prove_edge_prompt_for_task(
+            task,
             lhs,
             rhs,
             edge,
             mention_check_tool=False,
-            operand_names=operand_names,
             feedback=feedback,
             structured_json=True,
             forbid_canonical_writes=True,
             is_continuation=bool(conversation_id),
-            precondition_lean=task.protocol.precondition_lean,
-            ref_input_type=f"{task.ref_spec.lean_namespace}.Input",
-            proofs_dir_hint=proofs_dir_hint,
         )
         action = f"prove({edge.edge_key})"
         model_slug = normalize_cli_model(self._config.prover_model, effort=self._config.effort)

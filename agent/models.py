@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
+from verification.proof_audit import lean_dir_for_lib
 from verification.ref_translator import PortSpec, PythonRefSpec, RefSpec
 
 IRKind = Literal["duv", "state_ir", "temporal_ir", "spec_ir", "ref"]
@@ -81,6 +82,16 @@ class VerificationTask:
     defines: Tuple[str, ...] = ()
     include_dirs: Tuple[Path, ...] = ()
     use_lean_package: bool = False
+
+    @property
+    def lean_dir_name(self) -> str:
+        """Repository-relative Lean workspace directory owning `self.lean_lib_name`."""
+        return lean_dir_for_lib(self.lean_lib_name)
+
+    @property
+    def proofs_dir_hint(self) -> str:
+        """Canonical proofs directory hint for planner/prover prompts."""
+        return f"{self.lean_dir_name}/{self.lean_lib_name}/Proofs/"
 
 
 @dataclass

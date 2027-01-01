@@ -49,8 +49,8 @@ from agent.llm_backend import (
     TokenUsage,
     build_diagnose_and_patch_prompt,
     build_propose_ir_prompt,
-    build_prove_edge_prompt,
-    build_revise_ir_prompt,
+    build_prove_edge_prompt_for_task,
+    build_revise_ir_prompt_for_task,
     build_subdivide_edge_prompt,
     find_revisable_ir,
     insert_subdivided_ir,
@@ -442,14 +442,11 @@ class _AGYSession:
         target = find_revisable_ir(chain, failed_edge)
         if target is None:
             return chain, TokenUsage()
-        proofs_dir_hint = (
-            f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
-        )
-        prompt = build_revise_ir_prompt(
+        prompt = build_revise_ir_prompt_for_task(
+            task,
             target,
             feedback,
             mention_check_tool=True,
-            proofs_dir_hint=proofs_dir_hint,
         )
         action = f"revise_ir({target.node_id})"
         raw, usage, elapsed_s = await self._chat_or_trace_error(
@@ -534,20 +531,13 @@ class _AGYSession:
         attempt: int = 1,
     ) -> Tuple[ProverResponse, TokenUsage]:
         operand_ports = task.protocol.operand_ports
-        operand_names = [p.name for p in operand_ports]
-        proofs_dir_hint = (
-            f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
-        )
-        prompt = build_prove_edge_prompt(
+        prompt = build_prove_edge_prompt_for_task(
+            task,
             lhs,
             rhs,
             edge,
             mention_check_tool=True,
-            operand_names=operand_names,
             feedback=feedback,
-            precondition_lean=task.protocol.precondition_lean,
-            ref_input_type=f"{task.ref_spec.lean_namespace}.Input",
-            proofs_dir_hint=proofs_dir_hint,
         )
         action = f"prove({edge.edge_key})"
         with tempfile.TemporaryDirectory(prefix="theoremv_agy_prover_") as save_dir:

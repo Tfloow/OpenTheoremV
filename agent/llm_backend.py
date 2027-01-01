@@ -617,7 +617,7 @@ def build_propose_ir_prompt(
     forbid_canonical_writes: bool = False,
     proofs_dir_hint: Optional[str] = None,
 ) -> str:
-    pdir = proofs_dir_hint or f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
+    pdir = proofs_dir_hint or task.proofs_dir_hint
     tool_hint = "Validate the Lean module with `check_lean_candidate` before answering.\n" if mention_check_tool else ""
     write_hint = (
         f"Do NOT create or modify files under `{pdir}`. "
@@ -670,6 +670,53 @@ def build_revise_ir_prompt(
     )
 
 
+def build_revise_ir_prompt_for_task(
+    task: VerificationTask,
+    target: IRNode,
+    feedback: str,
+    *,
+    mention_check_tool: bool = False,
+    forbid_canonical_writes: bool = False,
+) -> str:
+    """Single owner for forwarding `VerificationTask` fields into `build_revise_ir_prompt`."""
+    return build_revise_ir_prompt(
+        target,
+        feedback,
+        mention_check_tool=mention_check_tool,
+        forbid_canonical_writes=forbid_canonical_writes,
+        proofs_dir_hint=task.proofs_dir_hint,
+    )
+
+
+def build_prove_edge_prompt_for_task(
+    task: VerificationTask,
+    lhs: IRNode,
+    rhs: IRNode,
+    edge: ProofEdge,
+    *,
+    mention_check_tool: bool = False,
+    feedback: Optional[str] = None,
+    structured_json: bool = False,
+    forbid_canonical_writes: bool = False,
+    is_continuation: bool = False,
+) -> str:
+    """Single owner for forwarding `VerificationTask` fields into `build_prove_edge_prompt`."""
+    return build_prove_edge_prompt(
+        lhs,
+        rhs,
+        edge,
+        mention_check_tool=mention_check_tool,
+        operand_names=[p.name for p in task.protocol.operand_ports],
+        feedback=feedback,
+        structured_json=structured_json,
+        forbid_canonical_writes=forbid_canonical_writes,
+        is_continuation=is_continuation,
+        precondition_lean=task.protocol.precondition_lean,
+        ref_input_type=f"{task.ref_spec.lean_namespace}.Input",
+        proofs_dir_hint=task.proofs_dir_hint,
+    )
+
+
 def build_subdivide_edge_prompt(
     task: VerificationTask,
     lhs: IRNode,
@@ -681,7 +728,7 @@ def build_subdivide_edge_prompt(
     forbid_canonical_writes: bool = False,
     proofs_dir_hint: Optional[str] = None,
 ) -> str:
-    pdir = proofs_dir_hint or f"{'lean-phase3' if task.lean_lib_name == 'TheoremVPhase3' else 'lean'}/{task.lean_lib_name}/Proofs/"
+    pdir = proofs_dir_hint or task.proofs_dir_hint
     tool_hint = ", validated with `check_lean_candidate`" if mention_check_tool else ""
     write_hint = (
         f"Do NOT create or modify files under `{pdir}`; return the complete module in your response.\n"
