@@ -1417,7 +1417,15 @@ def translate_c_ref_to_lean(
     in_map = {p.name: p for p in spec.inputs}
     data_inputs = [p for p in spec.inputs if p.name != "rm"]
     for i, (pname, pct) in enumerate(entry_params):
-        pspec = in_map.get(pname) or data_inputs[i]
+        pspec = in_map.get(pname)
+        if pspec is None:
+            if i >= len(data_inputs):
+                raise ValueError(
+                    f"Entry C function `{spec.entry_c_fn}` has {len(entry_params)} parameters "
+                    f"but `spec.inputs` only provides {len(data_inputs)} matching data inputs "
+                    f"(missing parameter `{pname}` at index {i})."
+                )
+            pspec = data_inputs[i]
         in_field = f"inp.{sanitize_ident(pspec.name, prefix='in_')}"
         call_args.append(_coerce_expr(in_field, CType("bv", pspec.width, False), pct))
     if entry_uses_rm:
@@ -1444,9 +1452,14 @@ def translate_c_ref_to_lean(
         lines.append("  { " + ", ".join(out_assigns) + " }")
     else:
         lines.append(f"  let resVal := {call_expr}")
-        p0 = spec.outputs[0]
-        fname = sanitize_ident(p0.name, prefix="out_")
-        lines.append(f"  {{ {fname} := {_coerce_expr('resVal', _get_fn_return_type(entry_decl), CType('bv', p0.width, False))} }}")
+        out_assigns = []
+        for p in spec.outputs:
+            fname = sanitize_ident(p.name, prefix="out_")
+            if p.name == "fflags":
+                out_assigns.append(f"{fname} := 0#{p.width}")
+            else:
+                out_assigns.append(f"{fname} := {_coerce_expr('resVal', _get_fn_return_type(entry_decl), CType('bv', p.width, False))}")
+        lines.append("  { " + ", ".join(out_assigns) + " }")
 
     lines.extend([
         "",

@@ -70,6 +70,8 @@ def generate_operand_samples(
     When `input_filter` is provided (e.g. `lambda r: r["rm"] < 5` for RISC-V FPU
     preconditions), only samples satisfying `input_filter(row)` are emitted.
     """
+    if num_samples <= 0:
+        return []
     rng = random.Random(seed)
     samples: List[Dict[str, int]] = []
 
@@ -105,6 +107,8 @@ def generate_ieee754_f32_samples(
     input_filter: Optional[Callable[[Dict[str, int]], bool]] = None,
 ) -> List[Dict[str, int]]:
     """Generate IEEE-754 f32 corner-case cross-products + randomized vectors."""
+    if num_samples <= 0:
+        return []
     rng = random.Random(seed)
     samples: List[Dict[str, int]] = []
 
@@ -289,6 +293,16 @@ def run_lean_diff_filter(
         )
 
     use_native = (mode == "native") or (mode == "auto" and len(test_samples) >= NATIVE_MODE_THRESHOLD)
+
+    if not test_samples:
+        return FilterResult(
+            edge_key=edge_key,
+            passed=False,
+            tested_samples=0,
+            mismatches=0,
+            elapsed_s=0.0,
+            error="No samples to test (empty sample list or exhausted input_filter).",
+        )
 
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix=f"theoremv_filter_{edge_key}_") as tmp:

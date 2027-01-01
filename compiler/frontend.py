@@ -8,6 +8,7 @@ Divergence from `paper.pdf` (tracked in `AGENTS.md`):
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -75,19 +76,45 @@ def elaborate_to_yosys_json(
             synthesize_vhdl_to_verilog(vhdl_files, top=top, out_verilog=synth_v, vhdl_std=vhdl_std)
             all_verilog.append(synth_v)
 
-        json_path = Path(out_json).resolve() if out_json is not None else (tmp_dir / f"{top}.json")
-        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_target = Path(out_json).resolve() if out_json is not None else (tmp_dir / f"{top}.json")
+        json_target.parent.mkdir(parents=True, exist_ok=True)
+        # Yosys `-p` tokenizer splits strictly on whitespace without shell quoting,
+        # so stage paths containing whitespace via symlinks / a temp output path.
+        def _yosys_safe_path(p: Path, prefix: str, idx: int) -> Path:
+            resolved = p.resolve()
+            if not any(ch.isspace() for ch in str(resolved)):
+                return resolved
+            link_path = tmp_dir / f"{prefix}_{idx}{resolved.suffix}"
+            link_path.symlink_to(resolved)
+            return link_path
+
+        safe_verilog = [_yosys_safe_path(f, "rtl", i) for i, f in enumerate(all_verilog)]
+        json_path = (
+            (tmp_dir / f"{top}_out.json")
+            if any(ch.isspace() for ch in str(json_target))
+            else json_target
+        )
 
         preproc_flags: List[str] = []
         if defines:
             for d in defines:
-                preproc_flags.append(d if d.startswith("-D") else f"-D{d}")
+                stripped = d.strip()
+                if not stripped or stripped == "-D":
+                    continue
+                if stripped.startswith("-D"):
+                    name = stripped[2:].strip()
+                    if not name:
+                        continue
+                    preproc_flags.append(f"-D{name}")
+                else:
+                    preproc_flags.append(f"-D{stripped}")
         if include_dirs:
-            for inc in include_dirs:
-                preproc_flags.append(f"-I{Path(inc).resolve()}")
+            for i, inc in enumerate(include_dirs):
+                safe_inc = _yosys_safe_path(Path(inc), "inc", i)
+                preproc_flags.append(f"-I{safe_inc}")
         flag_str = (" ".join(preproc_flags) + " ") if preproc_flags else ""
 
-        read_cmds = [f"read_verilog -sv {flag_str}{f}" for f in all_verilog]
+        read_cmds = [f"read_verilog -sv {flag_str}{f}" for f in safe_verilog]
         passes = [
             *read_cmds,
             f"hierarchy -check -top {top}",
@@ -110,7 +137,9 @@ def elaborate_to_yosys_json(
             )
 
         data = json.loads(json_path.read_text(encoding="utf-8"))
-        return data, json_path
+        if json_path != json_target:
+            shutil.copy2(json_path, json_target)
+        return data, json_target
     finally:
         if out_json is not None:
             tmp_ctx.cleanup()
