@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,12 @@ from compiler.cell_registry import COMB_CELL_EMITTERS, DFF_CELL_EMITTERS
 from compiler.dep_analysis import analyze_design
 from compiler.frontend import elaborate_to_yosys_json
 from compiler.ir import COMB_CELL_TYPES, DFF_CELL_TYPES, parse_yosys_json
-from compiler.lean_emitter import emit_design_lean
+from compiler.lean_emitter import (
+    compile_rtl_to_lean_package,
+    emit_design_lean,
+    emit_design_lean_package,
+)
+from verification.proof_audit import has_lake, lean_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -152,3 +159,182 @@ def test_phase1_benchmarks_emit_deterministically(rtl_rel: str, top: str, genera
     emitted = emit_design_lean(design, f"TheoremV.Generated.{mod_camel}")
     expected = (REPO_ROOT / generated_rel).read_text(encoding="utf-8")
     assert emitted == expected
+
+
+def test_verilog_defines_and_include_dirs(tmp_path: Path):
+    """Verify `-D` (`defines`) and `-I` (`include_dirs`) preprocessing in `elaborate_to_yosys_json`."""
+    inc_dir = tmp_path / "include"
+    inc_dir.mkdir()
+    (inc_dir / "widths.vh").write_text("`define DATA_W 8\n", encoding="utf-8")
+
+    rtl_file = tmp_path / "preproc_mod.v"
+    rtl_file.write_text(
+        '`include "widths.vh"\n'
+        "module preproc_mod(\n"
+        "  input  [`DATA_W-1:0] a,\n"
+        "  output [`DATA_W-1:0] y\n"
+        ");\n"
+        "`ifdef USE_INVERT\n"
+        "  assign y = ~a;\n"
+        "`else\n"
+        "  assign y = a + `ADD_CONST;\n"
+        "`endif\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+
+    raw_inv, _ = elaborate_to_yosys_json(
+        [rtl_file],
+        top="preproc_mod",
+        include_dirs=[inc_dir],
+        defines=["USE_INVERT"],
+    )
+    design_inv = parse_yosys_json(raw_inv, top="preproc_mod")
+    lean_inv = emit_design_lean(design_inv, "TheoremV.Test.PreprocInv")
+    assert "yosysNot" in lean_inv
+    assert "yosysAdd" not in lean_inv
+
+    raw_add, _ = elaborate_to_yosys_json(
+        [rtl_file],
+        top="preproc_mod",
+        include_dirs=[inc_dir],
+        defines=["-DADD_CONST=8'd5"],
+    )
+    design_add = parse_yosys_json(raw_add, top="preproc_mod")
+    lean_add = emit_design_lean(design_add, "TheoremV.Test.PreprocAdd")
+    assert "yosysAdd" in lean_add
+    assert "yosysNot" not in lean_add
+
+
+def test_emit_design_lean_package_and_on_demand_port_outs(tmp_path: Path):
+    """Verify per-module package emission, barrel re-exports, and on-demand `out_<port>`."""
+    out_dir = tmp_path / "FalseLoopPkg"
+    barrel, mod_paths, _design = compile_rtl_to_lean_package(
+        [REPO_ROOT / "benchmarks/phase1/false_loop_hier.v"],
+        top="false_loop_hier",
+        out_dir=out_dir,
+        root_namespace="TheoremV.Test.FalseLoopPkg",
+    )
+
+    assert barrel == tmp_path / "FalseLoopPkg.lean"
+    assert barrel.is_file()
+    names = [p.name for p in mod_paths]
+    assert names == ["Const_adder.lean", "False_loop_hier.lean"]
+
+    const_src = (out_dir / "Const_adder.lean").read_text(encoding="utf-8")
+    top_src = (out_dir / "False_loop_hier.lean").read_text(encoding="utf-8")
+    barrel_src = barrel.read_text(encoding="utf-8")
+
+    # Child module emits out_x and out_y because parent calls them
+    assert "def out_x " in const_src
+    assert "def out_y " in const_src
+    # Top module is not instantiated by any parent -> omits redundant out_<port> by default
+    assert "def out_acc_out " not in top_src
+    assert "def out_y1 " not in top_src
+    assert "def out_y2 " not in top_src
+    assert "def outputs " in top_src
+    assert "import TheoremV.Test.FalseLoopPkg.Const_adder" in top_src
+    assert "import TheoremV.Test.FalseLoopPkg.Const_adder" in barrel_src
+    assert "import TheoremV.Test.FalseLoopPkg.False_loop_hier" in barrel_src
+
+    # Explicit emit_all_port_outs=True restores top-level out_<port>
+    out_dir_all = tmp_path / "FalseLoopAll"
+    _, _, _ = compile_rtl_to_lean_package(
+        [REPO_ROOT / "benchmarks/phase1/false_loop_hier.v"],
+        top="false_loop_hier",
+        out_dir=out_dir_all,
+        root_namespace="TheoremV.Test.FalseLoopAll",
+        emit_all_port_outs=True,
+    )
+    top_all_src = (out_dir_all / "False_loop_hier.lean").read_text(encoding="utf-8")
+    assert "def out_acc_out " in top_all_src
+    assert "def out_y1 " in top_all_src
+    assert "def out_y2 " in top_all_src
+
+
+def test_large_struct_skips_repr_decidable_eq_and_elaborates_fast(tmp_path: Path):
+    """Structs with > 32 fields (and parent States wrapping them) derive `Inhabited` only."""
+    n_regs = 40
+    reg_decls = "\n".join(f"  reg [7:0] r{i};" for i in range(n_regs))
+    reg_upd = "\n".join(f"    r{i} <= d + 8'd{i};" for i in range(n_regs))
+    xor_terms = " ^ ".join(f"r{i}" for i in range(n_regs))
+
+    rtl_file = tmp_path / "large_state.v"
+    rtl_file.write_text(
+        "module big_child(input clk, input [7:0] d, output [7:0] y);\n"
+        f"{reg_decls}\n"
+        "  always @(posedge clk) begin\n"
+        f"{reg_upd}\n"
+        "  end\n"
+        f"  assign y = {xor_terms};\n"
+        "endmodule\n"
+        "module wrapper_top(input clk, input [7:0] d, output [7:0] y);\n"
+        "  big_child u0(.clk(clk), .d(d), .y(y));\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+
+    raw, _ = elaborate_to_yosys_json([rtl_file], top="wrapper_top", flatten=False)
+    design = parse_yosys_json(raw, top="wrapper_top")
+    lean_src = emit_design_lean(design, "TheoremV.Test.LargeState", emit_all_port_outs=False)
+
+    # Big_child.State (> 32 fields) and Wrapper_top.State (wraps Big_child.State) must omit Repr/DecidableEq
+    assert "namespace Big_child" in lean_src
+    assert "namespace Wrapper_top" in lean_src
+    # Input/Output have 1 field -> still derive Repr, DecidableEq, Inhabited; States derive Inhabited only
+    assert lean_src.count("  deriving Inhabited\n") == 2
+
+    if has_lake():
+        lean_file = tmp_path / "LargeState.lean"
+        lean_file.write_text(lean_src, encoding="utf-8")
+        t0 = time.perf_counter()
+        res = subprocess.run(
+            ["lake", "env", "lean", str(lean_file)],
+            cwd=REPO_ROOT / "lean",
+            env=lean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        elapsed = time.perf_counter() - t0
+        assert res.returncode == 0, f"Lean elaboration failed:\n{res.stdout}\n{res.stderr}"
+        assert elapsed < 15.0, f"Large-struct elaboration too slow: {elapsed:.2f}s"
+
+
+def test_long_comb_chain_uses_bounded_let_chunking_and_elaborates(tmp_path: Path):
+    """Combinational cones > `max_let_chunk` split into bounded helper defs and elaborate cleanly."""
+    n_stages = 150
+    wires = "\n".join(f"  wire [7:0] w{i};" for i in range(n_stages + 1))
+    assigns = "\n".join(f"  assign w{i + 1} = w{i} + 8'd{(i % 7) + 1};" for i in range(n_stages))
+    rtl_file = tmp_path / "deep_chain.v"
+    rtl_file.write_text(
+        "module deep_chain(input [7:0] a, output [7:0] y);\n"
+        f"{wires}\n"
+        "  assign w0 = a;\n"
+        f"{assigns}\n"
+        f"  assign y = w{n_stages};\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "DeepChainPkg"
+    _barrel, mod_paths, _design = compile_rtl_to_lean_package(
+        [rtl_file],
+        top="deep_chain",
+        out_dir=out_dir,
+        root_namespace="TheoremV.Test.DeepChainPkg",
+    )
+    mod_src = mod_paths[0].read_text(encoding="utf-8")
+    assert "private structure _Chunk_outputs_0" in mod_src
+    assert "private def _evalChunk_outputs_0" in mod_src
+
+    if has_lake():
+        res = subprocess.run(
+            ["lake", "env", "lean", str(mod_paths[0])],
+            cwd=REPO_ROOT / "lean",
+            env=lean_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, f"Chunked Lean elaboration failed:\n{res.stdout}\n{res.stderr}"

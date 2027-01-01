@@ -11,7 +11,7 @@ import json
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 
 VHDL_SUFFIXES = {".vhd", ".vhdl"}
@@ -50,12 +50,14 @@ def elaborate_to_yosys_json(
     out_json: Optional[Path] = None,
     flatten: bool = False,
     vhdl_std: str = "08",
-    include_dirs: Optional[List[Path]] = None,
+    include_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    defines: Sequence[str] = (),
 ) -> Tuple[dict, Path]:
     """Elaborate Verilog, SystemVerilog, or VHDL files into word-level Yosys JSON.
 
     By default (`flatten=False`), preserves module hierarchy and word-level RTLIL cells
-    (no bit-blasting via `techmap`/`abc`).
+    (no bit-blasting via `techmap`/`abc`). Supports Verilog preprocessor `-D` (`defines`)
+    and `-I` (`include_dirs`) flags for production RTL such as NVDLA.
     """
     files = [Path(f).resolve() for f in rtl_files]
     vhdl_files = [f for f in files if f.suffix.lower() in VHDL_SUFFIXES]
@@ -76,11 +78,16 @@ def elaborate_to_yosys_json(
         json_path = Path(out_json).resolve() if out_json is not None else (tmp_dir / f"{top}.json")
         json_path.parent.mkdir(parents=True, exist_ok=True)
 
-        inc_flags = ""
+        preproc_flags: List[str] = []
+        if defines:
+            for d in defines:
+                preproc_flags.append(d if d.startswith("-D") else f"-D{d}")
         if include_dirs:
-            inc_flags = " ".join(f"-I{Path(d).resolve()}" for d in include_dirs) + " "
+            for inc in include_dirs:
+                preproc_flags.append(f"-I{Path(inc).resolve()}")
+        flag_str = (" ".join(preproc_flags) + " ") if preproc_flags else ""
 
-        read_cmds = [f"read_verilog -sv {inc_flags}{f}" for f in all_verilog]
+        read_cmds = [f"read_verilog -sv {flag_str}{f}" for f in all_verilog]
         passes = [
             *read_cmds,
             f"hierarchy -check -top {top}",
