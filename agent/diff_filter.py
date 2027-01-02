@@ -282,8 +282,12 @@ def run_lean_diff_filter(
     edge_key = f"{lhs.node_id}_eq_{rhs.node_id}"
     if samples is not None:
         test_samples = list(samples)
+        if input_filter is not None:
+            test_samples = [s for s in test_samples if input_filter(s)]
     elif sample_generator is not None:
         test_samples = list(sample_generator())
+        if input_filter is not None:
+            test_samples = [s for s in test_samples if input_filter(s)]
     else:
         test_samples = generate_operand_samples(
             input_specs=input_specs,

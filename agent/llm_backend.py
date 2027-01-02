@@ -437,13 +437,18 @@ def _unwrap_lean_field(code: str) -> str:
     return ""
 
 
-def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Optional[str]:
+def validate_counterexample(
+    cex_raw: object,
+    operand_specs: Sequence[Any],
+    *,
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None,
+) -> Optional[str]:
     """Return why `cex_raw` is not a valid `{operand: unsigned int}` witness, or `None` if valid.
 
     Single owner of counterexample validation for parsed JSON text and for
     backends that return `ProverResponse` objects directly, so neither path can
-    route wrong-named, missing, extra, negative, bool, or out-of-width operands
-    into cocotb bug triage.
+    route wrong-named, missing, extra, negative, bool, out-of-width, or
+    precondition-violating operands into cocotb bug triage.
     """
     if not isinstance(cex_raw, dict):
         return f"counterexample is {type(cex_raw).__name__}, expected an object"
@@ -451,6 +456,7 @@ def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Op
     extra_keys = sorted(str(k) for k in set(cex_raw.keys()) - set(operand_names))
     if extra_keys:
         return f"unexpected operand keys {extra_keys}"
+    normalized: Dict[str, int] = {}
     for name in operand_names:
         if name not in cex_raw:
             return f"missing operand {name!r}"
@@ -461,6 +467,9 @@ def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Op
             return f"negative operand {name}={val}"
         if name in max_vals and val > max_vals[name]:
             return f"operand {name}={val} exceeds max {max_vals[name]}"
+        normalized[name] = int(val)
+    if input_filter is not None and not input_filter(normalized):
+        return f"counterexample {normalized!r} violates task input_filter precondition"
     return None
 
 

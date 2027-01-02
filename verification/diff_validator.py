@@ -403,5 +403,5 @@ def validate_rtl_against_lean(
         lean_build_s=round(lean_build_s, 3),
         lean_exec_s=round(lean_exec_s, 3),
         sim_exec_s=round(sim_exec_s, 3),
-        lean_file=str(out_lean.relative_to(REPO_ROOT)),
+        lean_file=str(out_lean.relative_to(REPO_ROOT)) if out_lean.is_relative_to(REPO_ROOT) else str(out_lean),
     )

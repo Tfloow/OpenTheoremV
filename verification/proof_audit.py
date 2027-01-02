@@ -99,6 +99,17 @@ def strip_lean_comments(text: str) -> str:
             if ch == "\\" and i + 1 < n:
                 out.append("  ")
                 i += 2
+            elif ch == "'":
+                # Skip Lean character literals like `'"'` inside interpolated strings (`s!"{'"'}"`).
+                if i + 2 < n and text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
+                    out.append("    ")
+                    i += 4
+                elif i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+                    out.append("   ")
+                    i += 3
+                else:
+                    out.append(" ")
+                    i += 1
             elif ch == '"':
                 in_string = False
                 out.append(" ")

@@ -778,16 +778,24 @@ class _FnLowerer:
             dst_ct = self.var_types[vname]
             return vname, _coerce_expr(rhs_expr, rhs_ct, dst_ct)
         if k == "MemberExpr":
-            mname = lhs_node.get("name", "")
-            base_node = lhs_node["inner"][0]
-            base_var = self._lvalue_root_name(base_node)
+            fields: List[str] = []
+            node = lhs_node
+            while node.get("kind") == "MemberExpr":
+                fields.append(sanitize_ident(node.get("name", ""), prefix="f_"))
+                node = node["inner"][0]
+            fields.reverse()
+            base_var = self._lvalue_root_name(node)
             assert base_var is not None
             base_ct = self.var_types[base_var]
             # Bit-pun union (`uA.f = a` or `uZ.ui = uiZ`) -> plain BitVec 32 assignment!
             if base_ct.kind == "bv":
                 return base_var, _coerce_expr(rhs_expr, rhs_ct, base_ct)
             cur = env.get(base_var, _lean_var_name(base_var))
-            return base_var, f"{{ {cur} with {sanitize_ident(mname, prefix='f_')} := ({rhs_expr}) }}"
+            val = f"({rhs_expr})"
+            for depth in range(len(fields) - 1, -1, -1):
+                prefix = ".".join([cur, *fields[:depth]])
+                val = f"{{ {prefix} with {fields[depth]} := {val} }}"
+            return base_var, val
         raise ValueError(f"Unsupported assignment target `{k}` in `{self.fname}`")
 
     def _lower_compound_assign(self, node: dict, env: Dict[str, str]) -> Tuple[str, str]:
@@ -808,6 +816,16 @@ class _FnLowerer:
                 res_e = f"(BitVec.sshiftRight ({le_prom}) (({re_expr}).toNat))"
             else:
                 res_e = f"(BitVec.ushiftRight ({le_prom}) (({re_expr}).toNat))"
+        elif base_op == "/":
+            if comp_res_ct.signed:
+                res_e = f"(BitVec.sdiv ({le_prom}) ({re_expr}))"
+            else:
+                res_e = f"(({le_prom}) / ({re_expr}))"
+        elif base_op == "%":
+            if comp_res_ct.signed:
+                res_e = f"(BitVec.srem ({le_prom}) ({re_expr}))"
+            else:
+                res_e = f"(({le_prom}) % ({re_expr}))"
         else:
             op_map = {"+": "+", "-": "-", "*": "*", "&": "&&&", "|": "|||", "^": "^^^"}
             res_e = f"(({le_prom}) {op_map[base_op]} ({re_expr}))"
@@ -1020,11 +1038,13 @@ class _FnLowerer:
             val_expr = f"(({le}) {op} 1#{lct.width})"
             target, assigned = self._assign_lvalue(lhs_node, val_expr, lct, env)
             new_env = dict(env)
-            lvar = _lean_var_name(target)
-            new_env[target] = lvar
-            return [f"{indent}let {lvar} : {self.var_types[target].lean_type()} := {assigned}"] + self._lower_stmts(
-                rest, new_env, label_vars, indent, fallthrough, continue_fn
-            )
+            if target == SF_FLAGS_VAR:
+                line = f"{indent}let _flags : BitVec 8 := {assigned}"
+            else:
+                lvar = _lean_var_name(target)
+                new_env[target] = lvar
+                line = f"{indent}let {lvar} : {self.var_types[target].lean_type()} := {assigned}"
+            return [line] + self._lower_stmts(rest, new_env, label_vars, indent, fallthrough, continue_fn)
 
         if kind == "CallExpr":
             ce, _cct, flg = self._lower_expr(stmt, env)
@@ -1126,10 +1146,15 @@ class _FnLowerer:
             tup = "(" + ", ".join(vals) + ")" if len(vals) > 1 else vals[0]
             return [f"{b_indent}{tup}"]
 
-        idx_expr = f"({lo} + _idx)" if step == 1 else f"({lo} + _idx * {step})"
+        if lo < 0:
+            step_expr = "Int.ofNat _idx" if step == 1 else f"Int.ofNat (_idx * {step})"
+            loop_val_expr = f"BitVec.ofInt {loop_ct.width} ({lo} + {step_expr})"
+        else:
+            idx_expr = f"({lo} + _idx)" if step == 1 else f"({lo} + _idx * {step})"
+            loop_val_expr = f"BitVec.ofNat {loop_ct.width} {idx_expr}"
         lines = [
             f"{indent}let {init_tuple} := (List.range {num_iters}).foldl (fun {init_tuple} _idx =>",
-            f"{indent}  let {l_loop_var} : {loop_ct.lean_type()} := BitVec.ofNat {loop_ct.width} {idx_expr}",
+            f"{indent}  let {l_loop_var} : {loop_ct.lean_type()} := {loop_val_expr}",
         ]
         lines.extend(self._lower_stmts([body_s], body_env, label_vars, indent + "  ", return_state, return_state))
         lines.append(f"{indent}) {init_tuple}")

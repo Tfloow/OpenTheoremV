@@ -390,8 +390,18 @@ class TheoremVOrchestrator:
         duv_gen_path = module_to_lean_path(self.lean_dir, task.duv_lean_module)
         duv_gen_code = duv_gen_path.read_text(encoding="utf-8")
         wrapper_code = emit_duv_wrapper_lean(task)
-        # Include generated RTL hash inside wrapper comment so fingerprint changes whenever RTL changes
-        rtl_fp = content_fingerprint(duv_gen_code)
+        # Include generated RTL hash inside wrapper comment so fingerprint changes whenever RTL changes.
+        # For package-mode outputs, hash the barrel file plus every submodule .lean file.
+        if task.use_lean_package:
+            pkg_dir = duv_gen_path.with_suffix("")
+            fp_parts = [f"{duv_gen_path.name}\n{duv_gen_code}"]
+            if pkg_dir.is_dir():
+                for sub_path in sorted(pkg_dir.rglob("*.lean")):
+                    rel = sub_path.relative_to(pkg_dir).as_posix()
+                    fp_parts.append(f"{rel}\n{sub_path.read_text(encoding='utf-8')}")
+            rtl_fp = content_fingerprint("\n---\n".join(fp_parts))
+        else:
+            rtl_fp = content_fingerprint(duv_gen_code)
         wrapper_with_fp = wrapper_code + f"-- duv_rtl_fingerprint: {rtl_fp}\n"
 
         duv_node = IRNode(
@@ -414,6 +424,13 @@ class TheoremVOrchestrator:
         cex_inputs: Dict[str, int],
     ) -> bool:
         """Return True if `DUV(x) != REF(x)` (suspected real RTL bug), False if `DUV(x) == REF(x)` (IR error)."""
+        if task.input_filter is not None and not task.input_filter(cex_inputs):
+            logger.warning(
+                "[%s] ignoring counterexample violating task.input_filter precondition: %s",
+                task.task_id,
+                cex_inputs,
+            )
+            return False
         ref_input_type = f"{task.ref_spec.lean_namespace}.Input"
         check = run_lean_diff_filter(
             lhs=duv_node,
@@ -425,6 +442,7 @@ class TheoremVOrchestrator:
             extra_imports=[task.ref_spec.lean_module],
             samples=[cex_inputs],
             timeout_s=self.edge_timeout_s,
+            input_filter=task.input_filter,
             option_output=(task.protocol.effective_mode == "handshake"),
         )
         return bool(not check.passed and check.mismatches > 0)

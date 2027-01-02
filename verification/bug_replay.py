@@ -111,6 +111,10 @@ def confirm_bug_in_sim(
     rtl_files_override: Optional[Sequence[Path]] = None,
 ) -> BugConfirmationResult:
     """Replay `trigger_inputs` on the RTL via cocotb and compare against native Python REF."""
+    if task.input_filter is not None and not task.input_filter(trigger_inputs):
+        raise ValueError(
+            f"trigger_inputs {trigger_inputs!r} violates input_filter precondition for task {task.task_id!r}"
+        )
     t0 = time.perf_counter()
     protocol = task.protocol
     rtl_files = list(rtl_files_override) if rtl_files_override is not None else list(task.rtl_files)

@@ -59,6 +59,7 @@ def make_fudian_fadd_task() -> VerificationTask:
         soundness_cycles=10_000,
         lean_lib_name="TheoremVPhase3",
         input_filter=fadd_input_filter,
+        use_lean_package=True,
     )
 
 

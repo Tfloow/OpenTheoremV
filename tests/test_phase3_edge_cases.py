@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -355,3 +356,169 @@ def test_fudian_fadd_rtl_cell_census_zero_unsupported():
             if not design.is_submodule_cell(cell) and cell.cell_type not in supported:
                 unsupported.setdefault(mname, set()).add(cell.cell_type)
     assert unsupported == {}, f"Unsupported Yosys cells in FADD.v: {unsupported}"
+
+
+def test_fudian_fadd_task_uses_lean_package_and_root_module_exists():
+    """Interrogation #4/#5: `make_fudian_fadd_task()` keeps package mode and root module exists."""
+    from benchmarks.phase3.fudian_fadd import make_fudian_fadd_task
+
+    assert make_fudian_fadd_task().use_lean_package is True
+    assert (REPO_ROOT / "lean-phase3" / "TheoremVPhase3.lean").is_file()
+
+
+def test_strip_lean_comments_handles_char_literal_inside_interpolated_string():
+    """Interrogation #7: `s!"{'"'}"` must not desynchronize `scan_forbidden_tokens`."""
+    from verification.proof_audit import count_theorems, discover_proof_files, scan_forbidden_tokens
+
+    src = (
+        "namespace TheoremV.Bypass\n"
+        "def trick : String := s!\"{'\"'}\"\n"
+        "theorem bogus : False := by\n"
+        "  sorry\n"
+        "end TheoremV.Bypass\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "Bypass.lean"
+        p.write_text(src, encoding="utf-8")
+        hits = scan_forbidden_tokens(Path(td), repo_root=Path(td))
+        assert len(hits) == 1
+        assert "sorry" in hits[0]
+        assert count_theorems(src) == 1
+        assert discover_proof_files(Path(td)) == [p]
+
+
+def test_validate_counterexample_and_confirm_bug_enforce_input_filter():
+    """Interrogation #2: precondition-violating witnesses cannot pass validation or confirm bugs."""
+    from agent.llm_backend import validate_counterexample
+    from benchmarks.phase3.fudian_fadd import make_fudian_fadd_task
+    from verification.bug_replay import confirm_bug_in_sim
+
+    task = make_fudian_fadd_task()
+    bad_cex = {"a": 0x3F800000, "b": 0x33000000, "rm": 6}
+    reason = validate_counterexample(bad_cex, task.protocol.operand_ports, input_filter=task.input_filter)
+    assert reason is not None
+    assert "input_filter" in reason
+    with pytest.raises(ValueError, match="input_filter"):
+        confirm_bug_in_sim(task, bad_cex)
+
+
+def test_run_lean_diff_filter_applies_input_filter_to_explicit_samples():
+    """Interrogation #3: `input_filter` filters explicit `samples` and `sample_generator` inputs."""
+    from agent.diff_filter import run_lean_diff_filter
+    from agent.models import IRNode
+
+    res = run_lean_diff_filter(
+        IRNode("L", "duv", "M", "M", "lhs"),
+        IRNode("R", "ref", "M", "M", "rhs"),
+        "M.Input",
+        [PortSpec("a", 8), PortSpec("rm", 3)],
+        [PortSpec("y", 8)],
+        REPO_ROOT / "lean",
+        samples=[{"a": 1, "rm": 6}],
+        input_filter=lambda row: row["rm"] < 5,
+    )
+    assert not res.passed
+    assert res.tested_samples == 0
+    assert res.error is not None
+
+    res_gen = run_lean_diff_filter(
+        IRNode("L", "duv", "M", "M", "lhs"),
+        IRNode("R", "ref", "M", "M", "rhs"),
+        "M.Input",
+        [PortSpec("a", 8), PortSpec("rm", 3)],
+        [PortSpec("y", 8)],
+        REPO_ROOT / "lean",
+        sample_generator=lambda: [{"a": 1, "rm": 6}],
+        input_filter=lambda row: row["rm"] < 5,
+    )
+    assert not res_gen.passed
+    assert res_gen.tested_samples == 0
+    assert res_gen.error is not None
+
+
+def test_c_ref_translator_interrogation_regressions():
+    """Interrogation #8-#11: nested struct assign, `/=`/`%=`, negative `for` bound, `softfloat_exceptionFlags++`."""
+    import subprocess
+
+    from verification.c_ref_translator import CRefSpec, translate_c_ref_to_lean
+    from verification.proof_audit import lean_env
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        cases = [
+            (
+                "nested_struct",
+                """
+#include <stdint.h>
+struct Inner { uint32_t x; };
+struct Outer { struct Inner inner; uint32_t y; };
+uint32_t f(uint32_t a) {
+    struct Outer s;
+    s.inner.x = a;
+    s.y = 1;
+    return s.inner.x + s.y;
+}
+""",
+                (PortSpec("a", 32),),
+                (PortSpec("res", 32),),
+            ),
+            (
+                "compound_div_mod",
+                """
+#include <stdint.h>
+uint32_t f(uint32_t x, uint32_t y) {
+    x /= y;
+    x %= y;
+    return x;
+}
+""",
+                (PortSpec("x", 32), PortSpec("y", 32)),
+                (PortSpec("res", 32),),
+            ),
+            (
+                "neg_for_bound",
+                """
+#include <stdint.h>
+int32_t f(int32_t a) {
+    int32_t acc = a;
+    for (int i = -2; i < 3; i++) {
+        acc += i;
+    }
+    return acc;
+}
+""",
+                (PortSpec("a", 32),),
+                (PortSpec("res", 32),),
+            ),
+            (
+                "flags_inc",
+                """
+#include <stdint.h>
+extern uint8_t softfloat_exceptionFlags;
+uint32_t f(uint32_t a) {
+    softfloat_exceptionFlags++;
+    return a;
+}
+""",
+                (PortSpec("a", 32),),
+                (PortSpec("result", 32), PortSpec("fflags", 5)),
+            ),
+        ]
+        for name, src, ins, outs in cases:
+            c = t / f"{name}.c"
+            c.write_text(src, encoding="utf-8")
+            lean_code = translate_c_ref_to_lean(
+                CRefSpec(
+                    name=name,
+                    sources=(c,),
+                    entry_c_fn="f",
+                    inputs=ins,
+                    outputs=outs,
+                    lean_module=f"T_{name}",
+                    lean_namespace=f"T_{name}",
+                )
+            )
+            lf = t / f"{name}.lean"
+            lf.write_text(lean_code, encoding="utf-8")
+            proc = subprocess.run(["lean", str(lf)], env=lean_env(), capture_output=True, text=True)
+            assert proc.returncode == 0, f"{name} failed Lean typecheck:\n{proc.stdout}{proc.stderr}\n{lean_code}"
