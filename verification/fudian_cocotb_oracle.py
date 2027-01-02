@@ -74,6 +74,11 @@ def _eval_lean_comb_fpu_duv(
     timeout_s: float = 120.0,
 ) -> tuple[int, int, Optional[Dict[str, object]]]:
     """Compare compiled Lean 4 combinational Fudian DUV (`outputs init inp`) against RTL outputs."""
+    if len(vectors) != len(expected_outputs):
+        raise ValueError(
+            f"Lean DUV input/output length mismatch: got {len(vectors)} vectors "
+            f"and {len(expected_outputs)} expected outputs"
+        )
     script_code = "\n".join([
         f"import {duv_module}",
         "",
@@ -212,6 +217,11 @@ def validate_fudian_comb_three_way(
         vectors=rtl_vectors,
         expected_outputs=rtl_outputs,
     )
+    if duv_tested != len(rtl_vectors):
+        raise RuntimeError(
+            f"Lean DUV tested count mismatch for `{top}`: "
+            f"expected {len(rtl_vectors)} vectors, got {duv_tested}"
+        )
 
     # 4. Check (c): RTL <-> Native SoftFloat 3e
     native_rtl_outputs = eval_softfloat_batch(op, rtl_vectors)
