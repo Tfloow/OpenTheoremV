@@ -33,6 +33,7 @@ Never silently substitute an algorithm, tool, benchmark simplification, axiom, o
 4. **Confirmed bug standard.** Reproduce any reported RTL defect on the original unmodified RTL using cocotb against the native reference model.
 5. **Sequential commits.** Commit changes sequentially in atomic commits after each milestone or change set. Keep main clean, use dedicated branch for fixes, new features, phases implementations, ... Once a milestone/fix/... is ready, push the branch, open a PR, explain what you did using `/teach` skill. For smaller code fix, use main, for proof of concept and scratch code use a working tree.
 6. **CHANGELOG** Keep a clear and comprehensible CHANGELOG.md that goes with each commit. Structure: `<DD-MM-YYYY HH:MM>: change-description`. If the changes modifies the end-user API entrypoint, update the `README.md` to keep it up to date and the docs. Make sure to keep `docs/architecture/*.rst` up-to-date and report any newly found limitations or discrepancies in it.
+7. **Phase implmentation**. When implementing a phase, you should always report to the user with a summary of what was done, blockers, solutions applied, Summary and hard exit gates. You should return the summary to the user and push it to the associated PR on github. Currently: Phase 3, PR #5.
 
 ## Rules and enforcement
 
