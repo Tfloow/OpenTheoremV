@@ -125,7 +125,7 @@ def elaborate_to_yosys_json(
             "opt_clean",
         ]
         if flatten:
-            passes.extend(["flatten", "opt_expr", "opt_clean"])
+            passes.extend(["flatten -noscopeinfo", "opt_expr", "opt_clean"])
         passes.append(f"write_json {json_path}")
 
         script = "; ".join(passes)

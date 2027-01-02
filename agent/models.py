@@ -82,6 +82,7 @@ class VerificationTask:
     defines: Tuple[str, ...] = ()
     include_dirs: Tuple[Path, ...] = ()
     use_lean_package: bool = False
+    flatten: bool = False
 
     @property
     def lean_dir_name(self) -> str:

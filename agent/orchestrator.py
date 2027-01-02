@@ -377,6 +377,7 @@ class TheoremVOrchestrator:
             defines=task.defines,
             include_dirs=task.include_dirs,
             use_package=task.use_lean_package,
+            flatten=task.flatten,
         )
         metrics.translator_validation_cycles = val.num_cycles
         metrics.translator_mismatches = val.mismatches

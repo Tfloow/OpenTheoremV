@@ -82,6 +82,7 @@ class ModuleEmitter:
         needed_out_ports: Optional[Set[str]] = None,
         max_deriving_fields: int = DEFAULT_MAX_DERIVING_FIELDS,
         child_full_deriving: Optional[Dict[str, bool]] = None,
+        child_has_state: Optional[Dict[str, bool]] = None,
         prune_outputs_cone: bool = False,
         max_let_chunk: int = DEFAULT_MAX_LET_CHUNK,
     ) -> None:
@@ -93,6 +94,7 @@ class ModuleEmitter:
         self.needed_out_ports = needed_out_ports
         self.max_deriving_fields = max_deriving_fields
         self.child_full_deriving = child_full_deriving or {}
+        self.child_has_state = child_has_state or {}
         self.prune_outputs_cone = prune_outputs_cone
         self.max_let_chunk = max_let_chunk
         self._var_override: Dict[str, str] = {}
@@ -110,6 +112,7 @@ class ModuleEmitter:
 
         self.dff_fields: Dict[str, str] = {}
         self.submod_fields: Dict[str, str] = {}
+        self.stateful_submod_fields: Dict[str, str] = {}
         self.comb_vars: Dict[str, str] = {}
 
         used_state: set[str] = set()
@@ -129,6 +132,8 @@ class ModuleEmitter:
                     base = f"{base}_{idx}"
                 used_state.add(base)
                 self.submod_fields[cname] = base
+                if self.child_has_state.get(cell.cell_type, True):
+                    self.stateful_submod_fields[cname] = base
             else:
                 base = shorten_cell_ident(cname, "c_", idx)
                 if base in used_vars:
@@ -261,7 +266,10 @@ class ModuleEmitter:
             child_ana = self.all_analyses[cell.cell_type]
             child_mod = self.design.modules[cell.cell_type]
             vname = self._subout_var(cname, out_p)
-            sub_st = f"st.{self.submod_fields[cname]}"
+            if cname in self.stateful_submod_fields:
+                sub_st = f"st.{self.stateful_submod_fields[cname]}"
+            else:
+                sub_st = f"{child_mod_lean}.init"
             out_fn = f"out_{sanitize_ident(out_p, prefix='out_')}"
 
             # Pass ONLY the input ports that affect `out_p` (per-output splitting, Fig. 4c)
@@ -293,12 +301,16 @@ class ModuleEmitter:
             return "  deriving Repr, DecidableEq, Inhabited"
         return "  deriving Inhabited"
 
+    def has_state(self) -> bool:
+        """Return True iff this module or any transitive submodule contains sequential state."""
+        return bool(self.dff_fields or self.stateful_submod_fields)
+
     def state_has_full_deriving(self) -> bool:
         """Return True iff `State` derives `Repr, DecidableEq, Inhabited`."""
-        field_count = len(self.dff_fields) + len(self.submod_fields)
+        field_count = len(self.dff_fields) + len(self.stateful_submod_fields)
         if field_count > self.max_deriving_fields:
             return False
-        for cname in self.submod_fields:
+        for cname in self.stateful_submod_fields:
             child_type = self.mod.cells[cname].cell_type
             if not self.child_full_deriving.get(child_type, True):
                 return False
@@ -470,7 +482,7 @@ class ModuleEmitter:
             cell = self.mod.cells[cname]
             for p_bits in cell.input_ports().values():
                 bits.extend(p_bits)
-        for cname in self.submod_fields:
+        for cname in self.stateful_submod_fields:
             cell = self.mod.cells[cname]
             child_ana = self.all_analyses[cell.cell_type]
             child_mod = self.design.modules[cell.cell_type]
@@ -495,20 +507,21 @@ class ModuleEmitter:
         lines.append(self._deriving_clause(len(self.input_fields)))
         lines.append("")
 
-        # State structure
+        # State structure (omits stateless combinational submodules so large compressor
+        # trees such as Fudian `Multiplier` stay well within Lean 4's 256-field ctor limit)
         lines.append("structure State where")
-        if not self.dff_fields and not self.submod_fields:
+        if not self.dff_fields and not self.stateful_submod_fields:
             lines.append("  _dummy : Unit := ()")
         else:
             for cname, fname in self.dff_fields.items():
                 w = len(self.mod.cells[cname].connections["Q"])
                 lines.append(f"  {fname} : BitVec {w} := 0#{w}")
-            for cname, fname in self.submod_fields.items():
+            for cname, fname in self.stateful_submod_fields.items():
                 child_lean = self.mod_lean_names[self.mod.cells[cname].cell_type]
                 lines.append(f"  {fname} : {child_lean}.State := {{}}")
         lines.append(
             self._deriving_clause(
-                len(self.dff_fields) + len(self.submod_fields),
+                len(self.dff_fields) + len(self.stateful_submod_fields),
                 allow_full=self.state_has_full_deriving(),
             )
         )
@@ -598,7 +611,7 @@ class ModuleEmitter:
         lines.append("")
 
         # Cycle-accurate next-state step function
-        if not self.dff_fields and not self.submod_fields:
+        if not self.dff_fields and not self.stateful_submod_fields:
             lines.append("def step (st : State) (_inp : Input) : State := st")
         else:
             step_order = self._step_eval_order()
@@ -620,7 +633,7 @@ class ModuleEmitter:
                 for cname, fname in self.dff_fields.items():
                     next_expr = self._emit_dff_next(cname, self.mod.cells[cname])
                     lines.append(f"    {fname} := {next_expr},")
-                for cname, fname in self.submod_fields.items():
+                for cname, fname in self.stateful_submod_fields.items():
                     cell = self.mod.cells[cname]
                     child_lean = self.mod_lean_names[cell.cell_type]
                     child_ana = self.all_analyses[cell.cell_type]
@@ -748,6 +761,7 @@ def emit_design_lean_package(
     mod_index = {mname: i for i, mname in enumerate(mod_order)}
     module_paths: List[Path] = []
     child_full_deriving: Dict[str, bool] = {}
+    child_has_state: Dict[str, bool] = {}
 
     for mname in mod_order:
         mod = design.modules[mname]
@@ -772,9 +786,11 @@ def emit_design_lean_package(
             needed_out_ports=None if needed_map is None else needed_map[mname],
             max_deriving_fields=max_deriving_fields,
             child_full_deriving=child_full_deriving,
+            child_has_state=child_has_state,
             prune_outputs_cone=True,
         )
         child_full_deriving[mname] = emitter.state_has_full_deriving()
+        child_has_state[mname] = emitter.has_state()
 
         imports = ["import TheoremV.Runtime"]
         for child_type in direct_children:
