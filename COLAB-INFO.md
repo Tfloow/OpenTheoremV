@@ -108,36 +108,75 @@ Test session `TEST` (High-RAM CPU, `DEFAULT` variant) reported these values.
 - CPUs `8`
 - Preinstalled tools: `git`, `uv` (`/usr/local/bin/uv`), `python3`, `apt-get`
 
-## OpenTheoremV Phase 0–2 experiment notes (2027-01-02)
+## OpenTheoremV Phase 0 to 2 experiment notes (2027-01-02)
 
-Ran on session `TEST` by cloning `https://github.com/Tfloow/OpenTheoremV.git` (`main` @ `7a884b2`) into `/content/OpenTheoremV`.
+> Mandatory first step on a fresh Colab VM. Run [`scripts/setup_colab.sh`](scripts/setup_colab.sh) before any verification script. The script is idempotent. It omits Ubuntu 24.04's `verilator` `5.020` and removed `zlibc` package, builds Verilator `v5.044` and `sby v0.72` from source, installs the Lean toolchain from `lean/lean-toolchain`, runs `uv sync --frozen`, and warms all Lean proof targets.
+>
+> ```bash
+> colab --auth=adc upload -s <name> scripts/setup_colab.sh /content/setup_colab.sh
+> colab --auth=adc exec -s <name> --timeout 0 <<'EOF'
+> import subprocess
+> p = subprocess.Popen(["bash", "/content/setup_colab.sh"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+> for line in p.stdout:
+>     print(line, end="", flush=True)
+> raise SystemExit(p.wait())
+> EOF
+> ```
+
+These notes come from cloning `https://github.com/Tfloow/OpenTheoremV.git` (`main` at `7a884b2`) into `/content/OpenTheoremV` on session `TEST`.
 
 ### Installed toolchain
 
 | Tool | Version / source | Notes |
 | :--- | :--- | :--- |
-| `yosys` | `0.33` (`apt`) | Works cleanly. |
+| `yosys` | `0.33` (`apt`) | Works. |
 | `ghdl` | `4.1.0` (`apt`) | Works with `cocotb 2.1.0`. |
-| `verilator` | `5.020` (`apt`) | **Too old for `cocotb 2.1.0`** (see blocker below). |
+| `verilator` | `5.020` (`apt`) replaced with `5.044` (source) | The `apt` version is too old for `cocotb 2.1.0`. Building `v5.044` to `/usr/local/bin/verilator` fixes the Verilog and SystemVerilog tasks. |
 | `z3` | `4.8.12` (`apt`) | Works with `sby`. |
-| `sby` | `v0.72` (built from GitHub) | Cloned to `/tmp/sby` and installed via `make install`. |
-| `lean` / `lake` | `4.29.0` / `5.0.0` (`elan`) | Installed under `/root/.elan/bin`; prepend to `PATH` in `exec` subprocesses. |
-| Python deps | `uv sync --frozen` | 50 packages checked cleanly. |
+| `sby` | `v0.72` (built from GitHub) | Cloned to `/tmp/sby` and installed with `make install`. |
+| `lean` / `lake` | `4.29.0` / `5.0.0` (`elan`) | Installed under `/root/.elan/bin`. Prepend `/root/.elan/bin` to `PATH` in `exec` subprocesses. |
+| Python deps | `uv sync --frozen` | 50 packages checked. |
 
-### What succeeded
+### Building Verilator `v5.044` from source
 
-- **VHDL Phase 2 pipeline** (`shift_add_mul_vhdl`, via `GHDL 4.1.0`): `PROVED`, `DUV ≡ IR1 ≡ REF`, `10,000` cycles, `0` mismatches, `50` LoC / `3` theorems.
-- **SymbiYosys baselines** (`sby v0.72` + `Z3 4.8.12`): `shift_add_mul` `TIMEOUT` (`30.033s`), `restoring_div` `PASS` (`1.472s`), `shift_add_mul_vhdl` `PASS` (`29.844s`).
-- **Lean 4 warm audit**: `lake_build_s: 4.957s` once cached (well under the `15.0s` Phase 0 gate).
+Ubuntu 24.04 removed the `zlibc` package. Omit it and install `zlib1g` and `zlib1g-dev` instead. Build with `autoconf && ./configure --prefix=/usr/local && make -j$(nproc) && make install` into `/usr/local/bin/verilator`. Keep `/usr/local/bin` before `/usr/bin` on `PATH`.
+
+| Stage | High-RAM (`8` CPUs, `TEST`) | Standard (`2` CPUs, `fresh-e2e`) |
+| :--- | ---: | ---: |
+| `apt_build_deps` | `32.88s` | included in `apt_deps` |
+| `git_clone`, `autoconf`, `configure`, `make`, and `make install` | `247.00s` (`make -j8` took `235.30s`) | `1427s` (`23 min 47 s`) |
+| Verilator total | `279.88s` (`4.66 min`) | `1427s` (`23 min 47 s`) |
+
+Use a High-RAM (`8`-CPU) session when available. Building Verilator `v5.044` takes `4.66 min` on 8 CPUs and `23 min 47 s` on 2 CPUs.
+
+Results from running `scripts/setup_colab.sh` on a fresh Standard VM (`fresh-e2e`, `2` CPUs).
+
+- `setup_colab.sh` exited `0` in `1508s` (`25 min 8 s`). `verilator_v5.044` took `1427s`, `lean_toolchain` took `23s`, `uv_sync` took `3s`, `lake_warmup` took `3s`, and `sby_v0.72` took `1s`.
+- `verify_phase2.py --backend scripted` exited `0` in `346.18s`. The global Lean audit passed with `15` theorems in `2.286s`.
+- `verify_phase0_1.py` failed on the first run because Phase 0 took `138.847s` against the `15.0s` gate. The original `lake_warmup` ran `lake build`, which builds only the `TheoremV` root and skips `TheoremV.Proofs.*`. `scripts/setup_colab.sh` now warms all proof targets with `audit_all_proofs`. Re-running `verify_phase0_1.py` with the warm cache exited `0` in `134.71s`, with a `2.339s` Phase 0 build and `0` mismatches across all 4 circuits over `10,000` cycles.
+
+### Passing results after Verilator `v5.044` and warm `lake build`
+
+These results ran on session `TEST` (`8` CPUs).
+
+- `scripts/verify_phase0_1.py` exited `0` in `101.937s`. Phase 0 warm `lake build` took `12.847s` (gate `< 15.0s`) with `15/15` theorems, `249` LoC, and `0` disallowed axioms or forbidden tokens. In Phase 1, `alu32` (Verilog / Verilator), `acc_fsm` (SystemVerilog / Verilator), `false_loop_hier` (Verilog / Verilator), and `mac_vhdl` (VHDL / GHDL) each passed `10,000` post-reset cycles with `0` mismatches.
+- `scripts/verify_phase2.py --backend scripted` exited `0` in `205.145s`.
+  - Controlled benchmarks `shift_add_mul_verilog`, `restoring_div_sv`, `shift_add_mul_vhdl`, and `shift_add_mul_buggy_repair` all proved with `10,000` cycles and `0` mismatches.
+  - Stage 3 bug replay confirmed the defect on unmodified `shift_add_mul_buggy.v` with Verilator at `{'a': 173, 'b': 222}` (`RTL={'product': 38407}` vs `REF={'product': 38406}`). It patched the RTL, re-validated `10,000` cycles with `0` mismatches, reused `['IR1_eq_REF']`, and re-proved `['DUV_eq_IR1']`.
+  - Direct proving ablations passed for `shift_add_mul_verilog_no_ir` (`19.559s`) and `restoring_div_sv_no_ir` (`8.418s`).
+  - SymbiYosys baselines (`sby v0.72` and `Z3 4.8.12`) reported `TIMEOUT` for `shift_add_mul` (`30.033s`), `PASS` for `restoring_div` (`1.496s`), and `PASS` for `shift_add_mul_vhdl` (`29.678s`).
+  - The global Lean 4 proof audit passed with `15` theorems, `249` LoC, `0` `sorry`/`admit`/custom axioms, and a `1.835s` build.
 
 ### Blockers and tips from failures
 
-1. **Verilator `5.020` is incompatible with `cocotb 2.1.0`.** Ubuntu 24.04's `apt-get install verilator` installs `5.020`, which fails compiling cocotb's `verilator.cpp` with missing `VerilatedVpi::clearEvalNeeded`, `doInertialPuts`, and `evalNeeded`. This broke every Verilog/SystemVerilog task (`shift_add_mul_verilog`, `restoring_div_sv`, `shift_add_mul_buggy_repair`, and both no-IR ablations). Build or install a newer Verilator compatible with `cocotb 2.1.0` instead of the Ubuntu `apt` package.
-2. **Cold `lake build` misses the `15.0s` Phase 0 gate.** `scripts/verify_phase0_1.py` audited `15/15` theorems with `0` disallowed axioms and `0` forbidden source hits, but failed because the initial cold build took `88.685s`. Run a warm-up `lake build` before running `verify_phase0_1.py`.
-3. **Early exit leaves stale Phase 1 reports.** When `verify_phase0_1.py` fails in Phase 0, `benchmarks/phase1/validation_report.{json,md}` on the VM remain the committed files from `main` rather than freshly generated results.
-4. **Cascading `sorryAx` in Phase 2 global audit.** Because `shift_add_mul_buggy_repair` errored at the Verilator build step before Stage 3 repair, the global audit reported `disallowed_axioms: {'TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1': ['sorryAx']}`.
-5. **Running `colab` without `--auth=adc` hangs on OAuth.** Even a read-only `colab sessions` call triggers the browser OAuth prompt and waits on stdin if `--auth=adc` is omitted.
-6. **Non-fatal `apt` timeout recovery.** Our first `apt-get` + `sby` + `elan` script hit the default `30s` `colab exec` timeout, yet the packages had finished installing in the background. Checking `shutil.which(...)` and using `DPkg::Lock::Timeout=120` avoided duplicate work on retry.
+1. **Verilator `5.020` fails with `cocotb 2.1.0`.** Ubuntu 24.04's `apt-get install verilator` installs `5.020`. It fails compiling `verilator.cpp` with missing `VerilatedVpi::clearEvalNeeded`, `doInertialPuts`, and `evalNeeded`. This broke `shift_add_mul_verilog`, `restoring_div_sv`, `shift_add_mul_buggy_repair`, and both no-IR ablations until `v5.044` was built from source.
+2. **Omit `zlibc` on Ubuntu 24.04.** `apt-get install` fails with `E: Unable to locate package zlibc`. Install `zlib1g` and `zlib1g-dev` instead.
+3. **Cold `lake build` misses the `15.0s` Phase 0 gate.** The first `scripts/verify_phase0_1.py` run audited `15/15` theorems with `0` disallowed axioms and `0` forbidden tokens, but failed because the cold build took `88.685s`. Warm all proof targets before running `verify_phase0_1.py`. Subsequent warm builds took `0.44s` to `12.847s`.
+4. **Early exit leaves stale Phase 1 reports.** When `verify_phase0_1.py` fails in Phase 0, `benchmarks/phase1/validation_report.{json,md}` on the VM remain the committed files from `main`.
+5. **Cascading `sorryAx` in Phase 2 global audit.** When `shift_add_mul_buggy_repair` failed during the Verilator build before Stage 3 repair, the global audit reported `disallowed_axioms: {'TheoremV.Proofs.ShiftAddMulBuggy.Edge_DUV_to_IR1.duv_eq_ir1': ['sorryAx']}`.
+6. **Omitting `--auth=adc` hangs on OAuth.** Even a read-only `colab sessions` call triggers the browser OAuth prompt and waits on stdin without `--auth=adc`.
+7. **Non-fatal `apt` timeout recovery.** The first `apt-get`, `sby`, and `elan` script hit the default `30s` `colab exec` timeout, yet the packages finished installing in the background. Checking `shutil.which(...)` and setting `DPkg::Lock::Timeout=120` avoided duplicate installs on retry.
+8. **Transient DNS errors on `colab exec`.** Chained download calls sometimes hit `Temporary failure in name resolution` on `*.prod.r.colab.dev`. Retrying the command resolved the error.
 
 ## Global options
 
