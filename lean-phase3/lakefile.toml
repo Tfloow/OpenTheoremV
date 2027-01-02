@@ -1,0 +1,19 @@
+name = "theoremv_phase3"
+version = "0.1.0"
+defaultTargets = ["TheoremVPhase3"]
+
+[[require]]
+name = "theoremv"
+path = "../lean"
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "v4.29.0"
+
+[[lean_lib]]
+name = "TheoremVPhase3"
+
+[[lean_exe]]
+name = "diff_filter"
+root = "DiffFilterMain"

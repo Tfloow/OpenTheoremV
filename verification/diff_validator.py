@@ -21,7 +21,12 @@ from cocotb_tools.runner import get_runner
 
 from compiler.dep_analysis import analyze_design
 from compiler.ir import Design
-from compiler.lean_emitter import compile_rtl_to_lean, sanitize_ident, sanitize_mod_name
+from compiler.lean_emitter import (
+    compile_rtl_to_lean,
+    compile_rtl_to_lean_package,
+    sanitize_ident,
+    sanitize_mod_name,
+)
 from verification.proof_audit import lean_env
 
 
@@ -169,25 +174,48 @@ def validate_rtl_against_lean(
     reset_active_high: bool = True,
     flatten: bool = False,
     seed: int = 42,
+    *,
+    lean_dir: Optional[Path] = None,
+    lean_lib_name: str = "TheoremV",
+    lean_module: Optional[str] = None,
+    defines: Sequence[str] = (),
+    include_dirs: Sequence[Path] = (),
+    use_package: bool = False,
 ) -> ValidationResult:
     """Compile RTL to Lean 4 and run bit-exact differential validation against cocotb."""
     files = [Path(f).resolve() for f in rtl_files]
     is_vhdl = any(f.suffix.lower() in {".vhd", ".vhdl"} for f in files)
     hdl_kind = "VHDL" if is_vhdl else ("SystemVerilog" if any(f.suffix.lower() == ".sv" for f in files) else "Verilog")
 
+    target_lean_dir = Path(lean_dir) if lean_dir is not None else LEAN_DIR
     mod_camel = sanitize_mod_name(top)
-    root_ns = f"TheoremV.Generated.{mod_camel}"
-    out_lean = GEN_DIR / f"{mod_camel}.lean"
+    root_ns = lean_module or f"{lean_lib_name}.Generated.{mod_camel}"
+    rel_parts = root_ns.split(".")
+    out_lean = target_lean_dir.joinpath(*rel_parts).with_suffix(".lean")
 
     # 1. Compile RTL -> Lean 4
     t0 = time.perf_counter()
-    _, design = compile_rtl_to_lean(
-        rtl_files=files,
-        top=top,
-        out_lean=out_lean,
-        root_namespace=root_ns,
-        flatten=flatten,
-    )
+    if use_package:
+        out_pkg_dir = target_lean_dir.joinpath(*rel_parts)
+        _, _, design = compile_rtl_to_lean_package(
+            rtl_files=files,
+            top=top,
+            out_dir=out_pkg_dir,
+            root_namespace=root_ns,
+            flatten=flatten,
+            defines=defines,
+            include_dirs=include_dirs,
+        )
+    else:
+        _, design = compile_rtl_to_lean(
+            rtl_files=files,
+            top=top,
+            out_lean=out_lean,
+            root_namespace=root_ns,
+            flatten=flatten,
+            defines=defines,
+            include_dirs=include_dirs,
+        )
     compile_s = time.perf_counter() - t0
 
     mod_order, analyses = analyze_design(design)
@@ -210,8 +238,8 @@ def validate_rtl_against_lean(
     # 2. Build generated Lean module
     t1 = time.perf_counter()
     build_res = subprocess.run(
-        ["lake", "build", f"TheoremV.Generated.{mod_camel}"],
-        cwd=LEAN_DIR,
+        ["lake", "build", root_ns],
+        cwd=target_lean_dir,
         env=_lean_env(),
         capture_output=True,
         text=True,
@@ -246,7 +274,7 @@ def validate_rtl_against_lean(
         runner_code = _emit_lean_runner(
             top_mod_lean=sanitize_mod_name(design.top),
             root_ns=root_ns,
-            import_mod=f"TheoremV.Generated.{mod_camel}",
+            import_mod=root_ns,
             input_ports=input_ports,
             output_ports=output_ports,
             is_sequential=is_sequential,
@@ -257,7 +285,7 @@ def validate_rtl_against_lean(
         t2 = time.perf_counter()
         exec_res = subprocess.run(
             ["lake", "env", "lean", "--run", str(runner_lean), str(lean_in), str(lean_out)],
-            cwd=LEAN_DIR,
+            cwd=target_lean_dir,
             env=_lean_env(),
             capture_output=True,
             text=True,
@@ -375,5 +403,5 @@ def validate_rtl_against_lean(
         lean_build_s=round(lean_build_s, 3),
         lean_exec_s=round(lean_exec_s, 3),
         sim_exec_s=round(sim_exec_s, 3),
-        lean_file=str(out_lean.relative_to(REPO_ROOT)),
+        lean_file=str(out_lean.relative_to(REPO_ROOT)) if out_lean.is_relative_to(REPO_ROOT) else str(out_lean),
     )

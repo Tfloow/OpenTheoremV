@@ -13,14 +13,39 @@ import json
 import random
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 from agent.models import FilterResult, IRNode
 from compiler.lean_emitter import sanitize_ident
 from verification.proof_audit import lean_env
 from verification.ref_translator import PortSpec
+
+NATIVE_MODE_THRESHOLD = 10_000
+_NATIVE_FILTER_LOCK = threading.Lock()
+
+# Deterministic IEEE-754 single-precision (f32) bit-pattern corners for Phase 3 FPU filtering
+IEEE754_F32_CORNERS: Tuple[int, ...] = (
+    0x00000000,  # +0.0
+    0x80000000,  # -0.0
+    0x00000001,  # +min_subnormal
+    0x80000001,  # -min_subnormal
+    0x007FFFFF,  # +max_subnormal
+    0x807FFFFF,  # -max_subnormal
+    0x00800000,  # +min_normal
+    0x80800000,  # -min_normal
+    0x3F800000,  # +1.0
+    0xBF800000,  # -1.0
+    0x7F7FFFFF,  # +max_normal
+    0xFF7FFFFF,  # -max_normal
+    0x7F800000,  # +inf
+    0xFF800000,  # -inf
+    0x7FC00000,  # canonical qNaN
+    0x7FC00001,  # non-canonical qNaN
+    0x7F800001,  # sNaN
+)
 
 
 def _corner_values(width: int) -> List[int]:
@@ -38,24 +63,84 @@ def generate_operand_samples(
     input_specs: Sequence[PortSpec],
     num_samples: int = 256,
     seed: int = 42,
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None,
 ) -> List[Dict[str, int]]:
-    """Generate deterministic corner-case + randomized operand dictionaries."""
+    """Generate deterministic corner-case + randomized operand dictionaries.
+
+    When `input_filter` is provided (e.g. `lambda r: r["rm"] < 5` for RISC-V FPU
+    preconditions), only samples satisfying `input_filter(row)` are emitted.
+    """
+    if num_samples <= 0:
+        return []
     rng = random.Random(seed)
     samples: List[Dict[str, int]] = []
 
     # 1. Cartesian product of corner values (capped to half of num_samples)
     corner_lists = [_corner_values(p.width) for p in input_specs]
     max_corners = max(1, min(num_samples // 2, 128))
-    for combo in itertools.islice(itertools.product(*corner_lists), max_corners):
-        samples.append({p.name: v for p, v in zip(input_specs, combo)})
+    for combo in itertools.product(*corner_lists):
+        if len(samples) >= max_corners:
+            break
+        row = {p.name: v for p, v in zip(input_specs, combo)}
+        if input_filter is None or input_filter(row):
+            samples.append(row)
 
     # 2. Randomized samples for the remaining budget
-    while len(samples) < num_samples:
-        row: Dict[str, int] = {}
+    max_attempts = max(num_samples * 32, 1024)
+    attempts = 0
+    while len(samples) < num_samples and attempts < max_attempts:
+        attempts += 1
+        row = {}
         for p in input_specs:
             mask = (1 << p.width) - 1
             row[p.name] = rng.getrandbits(p.width) & mask
-        samples.append(row)
+        if input_filter is None or input_filter(row):
+            samples.append(row)
+
+    return samples
+
+
+def generate_ieee754_f32_samples(
+    input_specs: Sequence[PortSpec],
+    num_samples: int = 10_000,
+    seed: int = 42,
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None,
+) -> List[Dict[str, int]]:
+    """Generate IEEE-754 f32 corner-case cross-products + randomized vectors."""
+    if num_samples <= 0:
+        return []
+    rng = random.Random(seed)
+    samples: List[Dict[str, int]] = []
+
+    corner_lists: List[Sequence[int]] = []
+    for p in input_specs:
+        if p.width == 32:
+            corner_lists.append(IEEE754_F32_CORNERS)
+        elif p.name == "rm" and p.width == 3:
+            corner_lists.append((0, 1, 2, 3, 4))
+        else:
+            corner_lists.append(_corner_values(p.width))
+
+    for combo in itertools.product(*corner_lists):
+        if len(samples) >= num_samples:
+            break
+        row = {p.name: v for p, v in zip(input_specs, combo)}
+        if input_filter is None or input_filter(row):
+            samples.append(row)
+
+    max_attempts = max(num_samples * 16, 4096)
+    attempts = 0
+    while len(samples) < num_samples and attempts < max_attempts:
+        attempts += 1
+        row = {}
+        for p in input_specs:
+            if p.name == "rm" and p.width == 3:
+                row[p.name] = rng.randrange(5)
+            else:
+                mask = (1 << p.width) - 1
+                row[p.name] = rng.getrandbits(p.width) & mask
+        if input_filter is None or input_filter(row):
+            samples.append(row)
 
     return samples
 
@@ -67,6 +152,7 @@ def _emit_diff_filter_script(
     input_specs: Sequence[PortSpec],
     output_specs: Sequence[PortSpec],
     extra_imports: Sequence[str] = (),
+    option_output: bool = False,
 ) -> str:
     """Emit a self-contained Lean 4 runner script comparing `lhs` and `rhs`."""
     imports = list(dict.fromkeys([*extra_imports, lhs.lean_module, rhs.lean_module]))
@@ -97,23 +183,78 @@ def _emit_diff_filter_script(
     lines.append(f"      let l := {lhs.qualified_fn} inp")
     lines.append(f"      let r := {rhs.qualified_fn} inp")
 
-    lhs_fields = [f"toString l.{sanitize_ident(p.name, prefix='out_')}.toNat" for p in output_specs]
-    rhs_fields = [f"toString r.{sanitize_ident(p.name, prefix='out_')}.toNat" for p in output_specs]
-    lhs_str = ' ++ " " ++ '.join(lhs_fields) if lhs_fields else '""'
-    rhs_str = ' ++ " " ++ '.join(rhs_fields) if rhs_fields else '""'
+    if option_output:
+        val_fields = [f"toString v.{sanitize_ident(p.name, prefix='out_')}.toNat" for p in output_specs]
+        val_str = ' ++ " " ++ '.join(val_fields) if val_fields else '""'
+        lines.extend([
+            "      if l != r then",
+            "        mismatches := mismatches + 1",
+            "        if firstMsg.isEmpty then",
+            f"          let ls := match l with | none => \"none\" | some v => {val_str}",
+            f"          let rs := match r with | none => \"none\" | some v => {val_str}",
+            "          firstMsg := s!\"{idx}|{trimmed}|{ls}|{rs}\"",
+            "      idx := idx + 1",
+        ])
+    else:
+        lhs_fields = [f"toString l.{sanitize_ident(p.name, prefix='out_')}.toNat" for p in output_specs]
+        rhs_fields = [f"toString r.{sanitize_ident(p.name, prefix='out_')}.toNat" for p in output_specs]
+        lhs_str = ' ++ " " ++ '.join(lhs_fields) if lhs_fields else '""'
+        rhs_str = ' ++ " " ++ '.join(rhs_fields) if rhs_fields else '""'
+        lines.extend([
+            "      if l != r then",
+            "        mismatches := mismatches + 1",
+            "        if firstMsg.isEmpty then",
+            f"          firstMsg := s!\"{{idx}}|{{trimmed}}|{{{lhs_str}}}|{{{rhs_str}}}\"",
+            "      idx := idx + 1",
+        ])
 
     lines.extend([
-        "      if l != r then",
-        "        mismatches := mismatches + 1",
-        "        if firstMsg.isEmpty then",
-        f"          firstMsg := s!\"{{idx}}|{{trimmed}}|{{{lhs_str}}}|{{{rhs_str}}}\"",
-        "      idx := idx + 1",
         "    let summary := s!\"{idx}\\n{mismatches}\\n{firstMsg}\\n\"",
         "    IO.FS.writeFile outPath summary",
         "  | _ => throw (IO.userError \"Usage: diff_filter <in.txt> <out.txt>\")",
         "",
     ])
     return "\n".join(lines)
+
+
+def _run_native_diff_filter(
+    lean_dir: Path,
+    script_code: str,
+    in_file: Path,
+    out_file: Path,
+    timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """Compile and execute `diff_filter` via the Lake-managed `lean_exe diff_filter` target (Decision D5)."""
+    lean_root = Path(lean_dir).resolve()
+    main_file = lean_root / "DiffFilterMain.lean"
+    bin_path = lean_root / ".lake" / "build" / "bin" / "diff_filter"
+    with _NATIVE_FILTER_LOCK:
+        prior = main_file.read_text(encoding="utf-8") if main_file.exists() else None
+        try:
+            main_file.write_text(script_code, encoding="utf-8")
+            build_proc = subprocess.run(
+                ["lake", "build", "diff_filter"],
+                cwd=lean_root,
+                env=lean_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            if build_proc.returncode != 0:
+                return build_proc
+            return subprocess.run(
+                [str(bin_path), str(in_file), str(out_file)],
+                cwd=lean_root,
+                env=lean_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        finally:
+            if prior is not None:
+                main_file.write_text(prior, encoding="utf-8")
+            else:
+                main_file.unlink(missing_ok=True)
 
 
 def run_lean_diff_filter(
@@ -128,14 +269,44 @@ def run_lean_diff_filter(
     seed: int = 42,
     samples: Optional[Sequence[Dict[str, int]]] = None,
     timeout_s: float = 60.0,
+    mode: Literal["auto", "interpret", "native"] = "auto",
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None,
+    sample_generator: Optional[Callable[[], Sequence[Dict[str, int]]]] = None,
+    option_output: bool = False,
 ) -> FilterResult:
-    """Execute native Lean differential testing between adjacent IR nodes `lhs` and `rhs`."""
+    """Execute Lean differential testing between adjacent IR nodes `lhs` and `rhs`.
+
+    Uses `lake env lean --run` for `< 10,000` samples and the Lake-managed native
+    `diff_filter` executable for `>= 10,000` samples when `mode="auto"` (Decision D5).
+    """
     edge_key = f"{lhs.node_id}_eq_{rhs.node_id}"
-    test_samples = list(samples) if samples is not None else generate_operand_samples(
-        input_specs=input_specs,
-        num_samples=num_samples,
-        seed=seed,
-    )
+    if samples is not None:
+        test_samples = list(samples)
+        if input_filter is not None:
+            test_samples = [s for s in test_samples if input_filter(s)]
+    elif sample_generator is not None:
+        test_samples = list(sample_generator())
+        if input_filter is not None:
+            test_samples = [s for s in test_samples if input_filter(s)]
+    else:
+        test_samples = generate_operand_samples(
+            input_specs=input_specs,
+            num_samples=num_samples,
+            seed=seed,
+            input_filter=input_filter,
+        )
+
+    use_native = (mode == "native") or (mode == "auto" and len(test_samples) >= NATIVE_MODE_THRESHOLD)
+
+    if not test_samples:
+        return FilterResult(
+            edge_key=edge_key,
+            passed=False,
+            tested_samples=0,
+            mismatches=0,
+            elapsed_s=0.0,
+            error="No samples to test (empty sample list or exhausted input_filter).",
+        )
 
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix=f"theoremv_filter_{edge_key}_") as tmp:
@@ -157,18 +328,28 @@ def run_lean_diff_filter(
             input_specs=input_specs,
             output_specs=output_specs,
             extra_imports=extra_imports,
+            option_output=option_output,
         )
-        script_file.write_text(script_code, encoding="utf-8")
 
         try:
-            proc = subprocess.run(
-                ["lake", "env", "lean", "--run", str(script_file), str(in_file), str(out_file)],
-                cwd=lean_dir,
-                env=lean_env(),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
+            if use_native:
+                proc = _run_native_diff_filter(
+                    lean_dir=lean_dir,
+                    script_code=script_code,
+                    in_file=in_file,
+                    out_file=out_file,
+                    timeout_s=timeout_s,
+                )
+            else:
+                script_file.write_text(script_code, encoding="utf-8")
+                proc = subprocess.run(
+                    ["lake", "env", "lean", "--run", str(script_file), str(in_file), str(out_file)],
+                    cwd=lean_dir,
+                    env=lean_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
         except subprocess.TimeoutExpired:
             return FilterResult(
                 edge_key=edge_key,
@@ -201,13 +382,23 @@ def run_lean_diff_filter(
             if len(parts) == 4:
                 idx = int(parts[0])
                 in_vals = [int(x) for x in parts[1].split()]
-                l_vals = [int(x) for x in parts[2].split()]
-                r_vals = [int(x) for x in parts[3].split()]
+                lhs_raw = parts[2].strip()
+                rhs_raw = parts[3].strip()
+                lhs_out: object = (
+                    None
+                    if lhs_raw == "none"
+                    else {p.name: int(v) for p, v in zip(output_specs, lhs_raw.split())}
+                )
+                rhs_out: object = (
+                    None
+                    if rhs_raw == "none"
+                    else {p.name: int(v) for p, v in zip(output_specs, rhs_raw.split())}
+                )
                 first_cex = {
                     "sample_index": idx,
                     "inputs": {p.name: v for p, v in zip(input_specs, in_vals)},
-                    "lhs_outputs": {p.name: v for p, v in zip(output_specs, l_vals)},
-                    "rhs_outputs": {p.name: v for p, v in zip(output_specs, r_vals)},
+                    "lhs_outputs": lhs_out,
+                    "rhs_outputs": rhs_out,
                 }
 
         return FilterResult(

@@ -7,12 +7,14 @@ __pycache__/
 
 # Lean / Lake
 lean/.lake/
+lean-phase3/.lake/
 *.olean
 *.ilean
 
 # Simulation / EDA build artifacts
 sim_build*/
 obj_dir/
+third_party/.build/
 *.vcd
 *.fst
 *.ghw
@@ -34,3 +36,5 @@ lean/TheoremV/Generated/
 docs/_build/
 docs/_generated/
 docs/api/_autosummary/
+
+*.tsv

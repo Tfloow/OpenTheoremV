@@ -15,7 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from verification.proof_audit import audit_all_proofs, has_lake, scan_forbidden_tokens  # noqa: E402
+from verification.proof_audit import audit_all_proofs, has_lake, scan_all_workspaces_forbidden_tokens  # noqa: E402
 
 
 def main() -> int:
@@ -36,7 +36,7 @@ def main() -> int:
         return pytest_res.returncode
 
     print("\n=== 2/2: Lean 4 Proof Trust-Base Audit ===")
-    forbidden = scan_forbidden_tokens(REPO_ROOT / "lean" / "TheoremV", repo_root=REPO_ROOT)
+    forbidden = scan_all_workspaces_forbidden_tokens(REPO_ROOT)
     if forbidden:
         print("FAIL: Forbidden Lean tokens detected:")
         for hit in forbidden:

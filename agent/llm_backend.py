@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from agent.models import BugConfirmationResult, IRNode, ProofEdge, ProverResponse, VerificationTask
+from verification.proof_audit import format_theorem_binders
 
 logger = logging.getLogger(__name__)
 
@@ -436,13 +437,18 @@ def _unwrap_lean_field(code: str) -> str:
     return ""
 
 
-def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Optional[str]:
+def validate_counterexample(
+    cex_raw: object,
+    operand_specs: Sequence[Any],
+    *,
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None,
+) -> Optional[str]:
     """Return why `cex_raw` is not a valid `{operand: unsigned int}` witness, or `None` if valid.
 
     Single owner of counterexample validation for parsed JSON text and for
     backends that return `ProverResponse` objects directly, so neither path can
-    route wrong-named, missing, extra, negative, bool, or out-of-width operands
-    into cocotb bug triage.
+    route wrong-named, missing, extra, negative, bool, out-of-width, or
+    precondition-violating operands into cocotb bug triage.
     """
     if not isinstance(cex_raw, dict):
         return f"counterexample is {type(cex_raw).__name__}, expected an object"
@@ -450,6 +456,7 @@ def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Op
     extra_keys = sorted(str(k) for k in set(cex_raw.keys()) - set(operand_names))
     if extra_keys:
         return f"unexpected operand keys {extra_keys}"
+    normalized: Dict[str, int] = {}
     for name in operand_names:
         if name not in cex_raw:
             return f"missing operand {name!r}"
@@ -460,6 +467,9 @@ def validate_counterexample(cex_raw: object, operand_specs: Sequence[Any]) -> Op
             return f"negative operand {name}={val}"
         if name in max_vals and val > max_vals[name]:
             return f"operand {name}={val} exceeds max {max_vals[name]}"
+        normalized[name] = int(val)
+    if input_filter is not None and not input_filter(normalized):
+        return f"counterexample {normalized!r} violates task input_filter precondition"
     return None
 
 
@@ -614,10 +624,12 @@ def build_propose_ir_prompt(
     *,
     mention_check_tool: bool = False,
     forbid_canonical_writes: bool = False,
+    proofs_dir_hint: Optional[str] = None,
 ) -> str:
+    pdir = proofs_dir_hint or task.proofs_dir_hint
     tool_hint = "Validate the Lean module with `check_lean_candidate` before answering.\n" if mention_check_tool else ""
     write_hint = (
-        "Do NOT create or modify files under `lean/TheoremV/Proofs/`. "
+        f"Do NOT create or modify files under `{pdir}`. "
         "If testing with Lean, use a scratch file in `/tmp` via `lake env lean` and return the complete module in your response.\n"
         if forbid_canonical_writes
         else ""
@@ -646,6 +658,7 @@ def build_revise_ir_prompt(
     *,
     mention_check_tool: bool = False,
     forbid_canonical_writes: bool = False,
+    proofs_dir_hint: str = "lean/TheoremV/Proofs/",
 ) -> str:
     tool_hint = (
         "Validate the revised Lean module with `check_lean_candidate` before answering.\n"
@@ -653,7 +666,7 @@ def build_revise_ir_prompt(
         else ""
     )
     write_hint = (
-        "Do NOT modify files under `lean/TheoremV/Proofs/`; return the complete revised module in your response.\n"
+        f"Do NOT modify files under `{proofs_dir_hint}`; return the complete revised module in your response.\n"
         if forbid_canonical_writes
         else ""
     )
@@ -666,6 +679,53 @@ def build_revise_ir_prompt(
     )
 
 
+def build_revise_ir_prompt_for_task(
+    task: VerificationTask,
+    target: IRNode,
+    feedback: str,
+    *,
+    mention_check_tool: bool = False,
+    forbid_canonical_writes: bool = False,
+) -> str:
+    """Single owner for forwarding `VerificationTask` fields into `build_revise_ir_prompt`."""
+    return build_revise_ir_prompt(
+        target,
+        feedback,
+        mention_check_tool=mention_check_tool,
+        forbid_canonical_writes=forbid_canonical_writes,
+        proofs_dir_hint=task.proofs_dir_hint,
+    )
+
+
+def build_prove_edge_prompt_for_task(
+    task: VerificationTask,
+    lhs: IRNode,
+    rhs: IRNode,
+    edge: ProofEdge,
+    *,
+    mention_check_tool: bool = False,
+    feedback: Optional[str] = None,
+    structured_json: bool = False,
+    forbid_canonical_writes: bool = False,
+    is_continuation: bool = False,
+) -> str:
+    """Single owner for forwarding `VerificationTask` fields into `build_prove_edge_prompt`."""
+    return build_prove_edge_prompt(
+        lhs,
+        rhs,
+        edge,
+        mention_check_tool=mention_check_tool,
+        operand_names=[p.name for p in task.protocol.operand_ports],
+        feedback=feedback,
+        structured_json=structured_json,
+        forbid_canonical_writes=forbid_canonical_writes,
+        is_continuation=is_continuation,
+        precondition_lean=task.protocol.precondition_lean,
+        ref_input_type=f"{task.ref_spec.lean_namespace}.Input",
+        proofs_dir_hint=task.proofs_dir_hint,
+    )
+
+
 def build_subdivide_edge_prompt(
     task: VerificationTask,
     lhs: IRNode,
@@ -675,10 +735,12 @@ def build_subdivide_edge_prompt(
     *,
     mention_check_tool: bool = False,
     forbid_canonical_writes: bool = False,
+    proofs_dir_hint: Optional[str] = None,
 ) -> str:
+    pdir = proofs_dir_hint or task.proofs_dir_hint
     tool_hint = ", validated with `check_lean_candidate`" if mention_check_tool else ""
     write_hint = (
-        "Do NOT create or modify files under `lean/TheoremV/Proofs/`; return the complete module in your response.\n"
+        f"Do NOT create or modify files under `{pdir}`; return the complete module in your response.\n"
         if forbid_canonical_writes
         else ""
     )
@@ -701,6 +763,9 @@ def build_prove_edge_prompt(
     structured_json: bool = False,
     forbid_canonical_writes: bool = False,
     is_continuation: bool = False,
+    precondition_lean: Optional[str] = None,
+    ref_input_type: Optional[str] = None,
+    proofs_dir_hint: str = "lean/TheoremV/Proofs/",
 ) -> str:
     tool_hint = (
         "Use `check_lean_candidate` to confirm it passes before returning the final ```lean``` block.\n"
@@ -708,7 +773,7 @@ def build_prove_edge_prompt(
         else ""
     )
     write_hint = (
-        "Do NOT create or modify any files under `lean/TheoremV/Proofs/`. "
+        f"Do NOT create or modify any files under `{proofs_dir_hint}`. "
         "If you test with Lean, write to a temporary file under `/tmp` and run `lake env lean`.\n"
         if forbid_canonical_writes
         else ""
@@ -745,9 +810,14 @@ def build_prove_edge_prompt(
             f"RHS ({rhs.lean_module}):\n```lean\n{rhs.lean_code}\n```\n"
         )
     )
+    if precondition_lean and precondition_lean.strip():
+        binders, _ = format_theorem_binders(ref_input_type or "_", precondition_lean)
+        thm_sig = f"theorem `{edge.theorem_name} {binders} : {lhs.qualified_fn} inp = {rhs.qualified_fn} inp`"
+    else:
+        thm_sig = f"theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp`"
     return (
         f"Write a complete Lean 4 proof module `{edge.lean_module}`.\n"
-        f"Wrap theorem `{edge.theorem_name} : ∀ inp, {lhs.qualified_fn} inp = {rhs.qualified_fn} inp` "
+        f"Wrap {thm_sig} "
         f"inside `namespace {edge.lean_module}` ... `end {edge.lean_module}`, with zero sorry/admit/custom axioms, "
         f"and end the file (after `end {edge.lean_module}`) with `#print axioms {edge.lean_module}.{edge.theorem_name}`.\n"
         f"{tool_hint}"

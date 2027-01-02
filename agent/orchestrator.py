@@ -38,38 +38,128 @@ from verification.bug_replay import confirm_bug_in_sim
 from verification.diff_validator import validate_rtl_against_lean
 from verification.proof_audit import (
     count_theorems,
+    format_theorem_binders,
     lean_env,
     parse_axiom_audit,
     scan_forbidden_tokens,
 )
-from verification.ref_translator import translate_python_ref_to_lean
 
 
 def emit_duv_wrapper_lean(task: VerificationTask) -> str:
-    """Emit a Lean 4 transaction wrapper lifting the cycle-accurate DUV FSM to `Ref.Input -> Ref.Output`."""
+    """Emit a Lean 4 transaction wrapper lifting the cycle-accurate DUV FSM to transaction level.
+
+    - ``combinational`` / ``fixed_latency``: ``Ref.Input -> Ref.Output``
+    - ``handshake`` (Decision D7): ``Ref.Input -> Option Ref.Output`` (``some out`` when ``out_valid``
+      asserts within ``max_cycles``, else ``none``), alongside ``ref_eval_opt := some (REF.eval inp)``.
+    """
     proto = task.protocol
+    mode = proto.effective_mode
     ref_ns = task.ref_spec.lean_namespace
     duv_ns = task.duv_lean_namespace
     wrap_ns = f"{task.proof_namespace}.DuvWrapper"
+    valid_in_port = proto.valid_in_port or proto.start_port
+    valid_out_port = proto.valid_out_port or proto.done_port
 
-    def _mk_duv_inp(*, rst_asserted: bool, start_val: int, use_operands: bool) -> str:
+    def _mk_duv_inp(*, rst_asserted: bool, start_val: int, use_operands: bool, ready_out_val: int = 1) -> str:
         fields: List[str] = []
         op_map = {p.name: p.width for p in proto.operand_ports}
+        in_map = dict(proto.rtl_input_map)
+        width_map = dict(proto.rtl_input_widths)
+        default_map = dict(proto.rtl_input_defaults)
         for pname in proto.rtl_input_order:
             fname = sanitize_ident(pname, prefix="in_")
+            # Resolve RTL input port -> REF operand name (explicit map, exact match, or Chisel `io_` prefix)
+            ref_op = in_map.get(pname)
+            if ref_op is None:
+                if pname in op_map:
+                    ref_op = pname
+                elif pname.startswith("io_") and pname[3:] in op_map:
+                    ref_op = pname[3:]
             if proto.reset_port is not None and pname == proto.reset_port:
                 bit = (1 if rst_asserted else 0) if proto.reset_active_high else (0 if rst_asserted else 1)
                 fields.append(f"{fname} := {bit}#1")
-            elif proto.start_port is not None and pname == proto.start_port:
+            elif valid_in_port is not None and pname == valid_in_port:
                 fields.append(f"{fname} := {start_val}#1")
-            elif use_operands and pname in op_map:
-                fields.append(f"{fname} := inp.{sanitize_ident(pname, prefix='in_')}")
+            elif proto.ready_out_port is not None and pname == proto.ready_out_port:
+                fields.append(f"{fname} := {ready_out_val}#1")
+            elif use_operands and ref_op is not None and ref_op in op_map:
+                fields.append(f"{fname} := inp.{sanitize_ident(ref_op, prefix='in_')}")
             else:
-                w = op_map.get(pname, 1)
-                fields.append(f"{fname} := 0#{w}")
+                w = width_map.get(pname, op_map.get(ref_op, 1) if ref_op is not None else 1)
+                val = default_map.get(pname, 0)
+                fields.append(f"{fname} := {val}#{w}")
         return "{ " + ", ".join(fields) + " }" if fields else "{}"
 
-    lines: List[str] = [
+    out_map = dict(proto.rtl_output_map)
+    rtl_out_set = set(proto.rtl_output_order)
+    out_fields = []
+    for p in proto.result_ports:
+        rtl_p = out_map.get(p.name)
+        if rtl_p is None:
+            if p.name in rtl_out_set:
+                rtl_p = p.name
+            elif f"io_{p.name}" in rtl_out_set:
+                rtl_p = f"io_{p.name}"
+            else:
+                rtl_p = p.name
+        out_fields.append(
+            f"{sanitize_ident(p.name, prefix='out_')} := out.{sanitize_ident(rtl_p, prefix='out_')}"
+        )
+    out_lit = "{ " + ", ".join(out_fields) + " }"
+
+    if mode == "handshake":
+        if valid_out_port is None:
+            raise ValueError(f"Handshake protocol for `{task.top}` requires `valid_out_port` or `done_port`.")
+        valid_out_field = sanitize_ident(valid_out_port, prefix="out_")
+        fuel = max(proto.max_cycles, proto.latency_cycles, 1)
+        rst_inp = _mk_duv_inp(rst_asserted=True, start_val=0, use_operands=False, ready_out_val=0)
+        launch_inp = _mk_duv_inp(rst_asserted=False, start_val=1, use_operands=True, ready_out_val=1)
+        idle_inp = _mk_duv_inp(rst_asserted=False, start_val=0, use_operands=True, ready_out_val=1)
+
+        lines: List[str] = [
+            f"import {task.duv_lean_module}",
+            f"import {task.ref_spec.lean_module}",
+            "",
+            "/-!",
+            f"# DUV Handshake Transaction Wrapper for `{task.top}`",
+            "",
+            "Lifts the variable-latency compiled RTL FSM to `Ref.Input -> Option Ref.Output`",
+            f"(Decision D7: returns `some out` when `{valid_out_port}` asserts within `{fuel}` cycles, else `none`).",
+            "-/",
+            "",
+            f"namespace {wrap_ns}",
+            "",
+            f"def runUntilValid (fuel : Nat) (st : {duv_ns}.State) (inp : {duv_ns}.Input) : Option {ref_ns}.Output :=",
+            "  match fuel with",
+            "  | 0 => none",
+            "  | k + 1 =>",
+            f"    let out := {duv_ns}.outputs st inp",
+            f"    if out.{valid_out_field} == 1#1 then",
+            f"      some {out_lit}",
+            "    else",
+            f"      runUntilValid k ({duv_ns}.step st inp) inp",
+            "",
+            f"def {task.duv_wrapper_fn} (inp : {ref_ns}.Input) : Option {ref_ns}.Output :=",
+            f"  let st0 := {duv_ns}.init",
+        ]
+        if proto.reset_port is not None:
+            lines.append(f"  let st1 := {duv_ns}.step ({duv_ns}.step st0 {rst_inp}) {rst_inp}")
+        else:
+            lines.append("  let st1 := st0")
+        lines.extend([
+            f"  let st2 := {duv_ns}.step st1 {launch_inp}",
+            f"  runUntilValid {fuel} st2 {idle_inp}",
+            "",
+            "@[inline, simp]",
+            f"def ref_eval_opt (inp : {ref_ns}.Input) : Option {ref_ns}.Output :=",
+            f"  some ({ref_ns}.{task.ref_spec.entry_fn} inp)",
+            "",
+            f"end {wrap_ns}",
+            "",
+        ])
+        return "\n".join(lines)
+
+    lines = [
         f"import {task.duv_lean_module}",
         f"import {task.ref_spec.lean_module}",
         "",
@@ -91,7 +181,7 @@ def emit_duv_wrapper_lean(task: VerificationTask) -> str:
         f"def {task.duv_wrapper_fn} (inp : {ref_ns}.Input) : {ref_ns}.Output :=",
     ]
 
-    if proto.clock_port is None:
+    if mode == "combinational":
         comb_inp = _mk_duv_inp(rst_asserted=False, start_val=0, use_operands=True)
         lines.append(f"  let out := {duv_ns}.outputs {duv_ns}.init {comb_inp}")
     else:
@@ -107,11 +197,7 @@ def emit_duv_wrapper_lean(task: VerificationTask) -> str:
         lines.append(f"  let stDone := runSteps {proto.latency_cycles} st2 {idle_inp}")
         lines.append(f"  let out := {duv_ns}.outputs stDone {idle_inp}")
 
-    out_fields = [
-        f"{sanitize_ident(p.name, prefix='out_')} := out.{sanitize_ident(p.name, prefix='out_')}"
-        for p in proto.result_ports
-    ]
-    lines.append("  { " + ", ".join(out_fields) + " }")
+    lines.append(f"  {out_lit}")
     lines.extend([
         "",
         f"end {wrap_ns}",
@@ -142,6 +228,7 @@ def emit_end_to_end_composition_lean(
         *[e.lean_module for e in edges],
     ]))
 
+    binders, call_args = format_theorem_binders(f"{ref_ns}.Input", task.protocol.precondition_lean)
     lines: List[str] = [
         *[f"import {m}" for m in imports],
         "",
@@ -153,12 +240,12 @@ def emit_end_to_end_composition_lean(
         "",
         f"namespace {mod_name}",
         "",
-        f"theorem {thm_short} (inp : {ref_ns}.Input) :",
+        f"theorem {thm_short} {binders} :",
         f"    {duv_node.qualified_fn} inp = {ref_node.qualified_fn} inp := by",
     ]
 
     for idx, edge in enumerate(edges):
-        lines.append(f"  have h{idx} := {edge.lean_module}.{edge.theorem_name} inp")
+        lines.append(f"  have h{idx} := {edge.lean_module}.{edge.theorem_name} {call_args}")
 
     if len(edges) == 1:
         lines.append("  exact h0")
@@ -284,6 +371,13 @@ class TheoremVOrchestrator:
             num_cycles=task.soundness_cycles,
             reset_port=task.protocol.reset_port,
             reset_active_high=task.protocol.reset_active_high,
+            lean_dir=self.lean_dir,
+            lean_lib_name=task.lean_lib_name,
+            lean_module=task.duv_lean_module,
+            defines=task.defines,
+            include_dirs=task.include_dirs,
+            use_package=task.use_lean_package,
+            flatten=task.flatten,
         )
         metrics.translator_validation_cycles = val.num_cycles
         metrics.translator_mismatches = val.mismatches
@@ -297,8 +391,18 @@ class TheoremVOrchestrator:
         duv_gen_path = module_to_lean_path(self.lean_dir, task.duv_lean_module)
         duv_gen_code = duv_gen_path.read_text(encoding="utf-8")
         wrapper_code = emit_duv_wrapper_lean(task)
-        # Include generated RTL hash inside wrapper comment so fingerprint changes whenever RTL changes
-        rtl_fp = content_fingerprint(duv_gen_code)
+        # Include generated RTL hash inside wrapper comment so fingerprint changes whenever RTL changes.
+        # For package-mode outputs, hash the barrel file plus every submodule .lean file.
+        if task.use_lean_package:
+            pkg_dir = duv_gen_path.with_suffix("")
+            fp_parts = [f"{duv_gen_path.name}\n{duv_gen_code}"]
+            if pkg_dir.is_dir():
+                for sub_path in sorted(pkg_dir.rglob("*.lean")):
+                    rel = sub_path.relative_to(pkg_dir).as_posix()
+                    fp_parts.append(f"{rel}\n{sub_path.read_text(encoding='utf-8')}")
+            rtl_fp = content_fingerprint("\n---\n".join(fp_parts))
+        else:
+            rtl_fp = content_fingerprint(duv_gen_code)
         wrapper_with_fp = wrapper_code + f"-- duv_rtl_fingerprint: {rtl_fp}\n"
 
         duv_node = IRNode(
@@ -321,6 +425,13 @@ class TheoremVOrchestrator:
         cex_inputs: Dict[str, int],
     ) -> bool:
         """Return True if `DUV(x) != REF(x)` (suspected real RTL bug), False if `DUV(x) == REF(x)` (IR error)."""
+        if task.input_filter is not None and not task.input_filter(cex_inputs):
+            logger.warning(
+                "[%s] ignoring counterexample violating task.input_filter precondition: %s",
+                task.task_id,
+                cex_inputs,
+            )
+            return False
         ref_input_type = f"{task.ref_spec.lean_namespace}.Input"
         check = run_lean_diff_filter(
             lhs=duv_node,
@@ -332,6 +443,8 @@ class TheoremVOrchestrator:
             extra_imports=[task.ref_spec.lean_module],
             samples=[cex_inputs],
             timeout_s=self.edge_timeout_s,
+            input_filter=task.input_filter,
+            option_output=(task.protocol.effective_mode == "handshake"),
         )
         return bool(not check.passed and check.mismatches > 0)
 
@@ -420,10 +533,10 @@ class TheoremVOrchestrator:
         repair_events: List[RepairEvent] = []
         proof_cache: Dict[str, EdgeProofResult] = {}
 
-        # Stage 1a: Translate Python golden REF -> Lean 4 REF module and build it
+        # Stage 1a: Translate golden REF -> Lean 4 REF module and build it (via RefSpec Protocol)
         logger.info("[%s] Stage 1a: translating & building Lean REF (%s)", task.task_id, task.ref_spec.lean_module)
         ref_path = module_to_lean_path(self.lean_dir, task.ref_spec.lean_module)
-        ref_code = translate_python_ref_to_lean(task.ref_spec, out_lean=ref_path)
+        ref_code = task.ref_spec.translate_to_lean(out_lean=ref_path)
         ref_node = IRNode(
             node_id="REF",
             kind="ref",
@@ -431,7 +544,7 @@ class TheoremVOrchestrator:
             lean_namespace=task.ref_spec.lean_namespace,
             entry_fn=task.ref_spec.entry_fn,
             lean_code=ref_code,
-            description=f"Translated Python golden reference for {task.top}",
+            description=f"Translated golden reference for {task.top}",
         )
         metrics.lean_build_s = round(
             metrics.lean_build_s + _lake_build_module(self.lean_dir, ref_node.lean_module, self.edge_timeout_s),
@@ -447,6 +560,17 @@ class TheoremVOrchestrator:
             logger.info("[%s] Stage 1b: compiling DUV & validating %d cycles via cocotb", task.task_id, task.soundness_cycles)
             duv_node = self._compile_and_validate_duv(task, current_rtl_files, metrics)
             logger.info("[%s] Stage 1b passed (%d cycles, 0 mismatches)", task.task_id, metrics.translator_validation_cycles)
+
+            if task.protocol.effective_mode == "handshake":
+                ref_node = IRNode(
+                    node_id="REF",
+                    kind="ref",
+                    lean_module=duv_node.lean_module,
+                    lean_namespace=duv_node.lean_namespace,
+                    entry_fn="ref_eval_opt",
+                    lean_code=ref_code,
+                    description=f"Option-lifted golden reference for handshake module {task.top}",
+                )
 
             chain: List[IRNode] = [duv_node, ref_node]
             last_edges: List[ProofEdge] = []
@@ -501,6 +625,8 @@ class TheoremVOrchestrator:
                             extra_imports=[task.ref_spec.lean_module],
                             num_samples=self.filter_samples,
                             timeout_s=self.edge_timeout_s,
+                            input_filter=task.input_filter,
+                            option_output=(task.protocol.effective_mode == "handshake"),
                         )
                         if not fres.passed:
                             logger.warning("[%s] diff-filter mismatch on %s: %s", task.task_id, edge.edge_key, fres.error or fres.first_counterexample)

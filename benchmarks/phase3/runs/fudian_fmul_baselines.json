@@ -1,0 +1,90 @@
+{
+  "benchmark": "XiangShan Fudian FMUL(8, 24)",
+  "phase": "3.4",
+  "rtl_source": "benchmarks/phase3/generated_rtl/FMUL.v",
+  "upstream_commit": "third_party/fudian @ e1bd4695",
+  "ref_source": "lean-phase3/TheoremVPhase3/Ref/SoftFloatF32Mul.lean",
+  "ref_upstream_commit": "third_party/berkeley-softfloat-3 @ c7108fe3 (SPECIALIZE_TYPE=RISCV, tininess after rounding)",
+  "rtl_stats": {
+    "modules": 11,
+    "yosys_cells": 689,
+    "unsupported_cells": 0,
+    "generated_lean_files": 12,
+    "generated_lean_loc": 2169
+  },
+  "three_way_differential_gate": {
+    "rtl_vs_duv_vectors": 11445,
+    "rtl_vs_duv_mismatches": 0,
+    "native_vs_ref_vectors": 101445,
+    "native_vs_ref_mismatches": 0,
+    "rtl_vs_native_vectors": 11445,
+    "rtl_vs_native_mismatches": 0,
+    "elapsed_s": 56.67
+  },
+  "ir1_diff_filter": {
+    "vectors": 101445,
+    "duv_vs_ir1_mismatches": 0,
+    "duv_vs_ir1_s": 98.8,
+    "ir1_vs_ref_mismatches": 0,
+    "ir1_vs_ref_s": 68.13
+  },
+  "baselines": {
+    "sby_z3_commutativity_miter": {
+      "tool": "SymbiYosys (sby) + Z3 (smtbmc z3)",
+      "property": "FMUL(a, b, rm) == FMUL(b, a, rm) (depth 1, combinational)",
+      "note": "Divergence from paper.pdf X-EPIC GalaxFV HEC (open-source baseline)",
+      "timeout_s": 120.0,
+      "elapsed_s": 120.01,
+      "outcome": "TIMEOUT"
+    },
+    "ours_without_speculated_ir": {
+      "tool": "Lean 4 v4.29.0 monolithic bv_decide (unfolding FMUL + Multiplier without IR1)",
+      "timeout_s": 120.0,
+      "elapsed_s": 49.08,
+      "exit_code": 1,
+      "outcome": "ERROR",
+      "detail": "vLe, bvGt, bvGe, bvLogicNot, bvLogicAnd, bvLogicOr,\n        bvReduceAnd, bvReduceOr, bvReduceXor, bvReduceBool, bvMux, bvPmux,\n  \u0335  \u0335 \u0335 \u0335 \u0335 \u0335yosysShl, yosysShr, \u0335y\u0335o\u0335s\u0335y\u0335s\u0335S\u0335s\u0335h\u0335r\u0335,\u0335 \u0335y\u0335o\u0335s\u0335y\u0335s\u0335S\u0335h\u0335i\u0335f\u0335t\u0335,\u0335 \u0335y\u0335o\u0335s\u0335y\u0335s\u0335S\u0335h\u0335i\u0335f\u0335t\u0335x\u0335,\u0335\n        y\u0332o\u0332s\u0332y\u0332s\u0332S\u0332s\u0332h\u0332r\u0332,\u0332 \u0332y\u0332o\u0332s\u0332y\u0332s\u0332S\u0332h\u0332i\u0332f\u0332t\u0332x\u0332,\u0332 \u0332Output.mk.injEq\n  \u0335 \u0335 \u0335 \u0335 \u0335]\n\nNote: This linter can be disabled with `set_option linter.unusedSimpArgs false`\n\n"
+    },
+    "hierarchy_ablation": {
+      "hierarchical": {
+        "modules": 11,
+        "yosys_cells": 689,
+        "outcome": "PROVED",
+        "wall_time_s": 243.79,
+        "lean_build_time_s": 243.79,
+        "peak_rss_mib": 5275.23,
+        "proof_files": 7,
+        "proof_loc": 3984,
+        "theorem_count": 116,
+        "tokens": 0,
+        "note": "Clean Lean 4 proof-check rebuild of hierarchical Proofs/FudianFmul modules (MultiplierSpec + SubmoduleSpecs + Edge_DUV_to_IR1 + Edge_IR1_to_REF + EndToEnd). Tokens=0 (deterministic proof modules, not live LLM loop)."
+      },
+      "flattened": {
+        "modules": 1,
+        "yosys_cells": 2030,
+        "generated_lean_loc": 15997,
+        "flat_model_compiled": false,
+        "outcome": "TIMEOUT",
+        "wall_time_s": 120.0,
+        "lean_build_time_s": 120.0,
+        "peak_rss_mib": 0.0,
+        "proof_loc": 25,
+        "theorem_count": 1,
+        "tokens": 0,
+        "note": "Flattened FMUL (flatten -noscopeinfo) destroys Multiplier/CLZ/RoundingUnit submodule boundaries; monolithic bv_decide cannot decompose the 25x25 multiplier.",
+        "detail": "Exceeded 120.0s timeout on flattened 2030-cell FMUL (no Multiplier/CLZ/RoundingUnit submodule boundaries)"
+      }
+    }
+  },
+  "ours_with_speculated_ir": {
+    "end_to_end_theorem": "TheoremVPhase3.Proofs.FudianFmul.EndToEnd.duv_equiv_ref",
+    "precondition": "inp.rm.toNat < 5",
+    "proof_files": 7,
+    "proof_loc": 3984,
+    "theorem_count": 116,
+    "sorry_count": 0,
+    "admit_count": 0,
+    "custom_axioms": 0,
+    "outcome": "PROVED"
+  }
+}

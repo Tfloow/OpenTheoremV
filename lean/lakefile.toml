@@ -4,3 +4,7 @@ defaultTargets = ["TheoremV"]
 
 [[lean_lib]]
 name = "TheoremV"
+
+[[lean_exe]]
+name = "diff_filter"
+root = "DiffFilterMain"

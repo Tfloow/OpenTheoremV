@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
-from verification.ref_translator import PortSpec, PythonRefSpec
+from verification.proof_audit import lean_dir_for_lib
+from verification.ref_translator import PortSpec, PythonRefSpec, RefSpec
 
 IRKind = Literal["duv", "state_ir", "temporal_ir", "spec_ir", "ref"]
 EdgeStatus = Literal["pending", "filtered", "proving", "proved", "timeout", "counterexample", "error"]
@@ -26,9 +27,12 @@ def content_fingerprint(*parts: str) -> str:
     return h.hexdigest()[:16]
 
 
+ProtocolMode = Literal["combinational", "fixed_latency", "handshake"]
+
+
 @dataclass(frozen=True)
 class TransactionProtocol:
-    """Describes how a multi-cycle (or combinational) RTL transaction maps to REF inputs/outputs."""
+    """Describes how a combinational, fixed-latency, or handshake RTL transaction maps to REF."""
 
     clock_port: Optional[str]
     reset_port: Optional[str]
@@ -40,6 +44,23 @@ class TransactionProtocol:
     result_ports: Tuple[PortSpec, ...]
     rtl_input_order: Tuple[str, ...]
     rtl_output_order: Tuple[str, ...]
+    mode: Optional[ProtocolMode] = None
+    valid_in_port: Optional[str] = None
+    ready_in_port: Optional[str] = None
+    valid_out_port: Optional[str] = None
+    ready_out_port: Optional[str] = None
+    max_cycles: int = 0
+    precondition_lean: Optional[str] = None
+    rtl_input_map: Tuple[Tuple[str, str], ...] = ()
+    rtl_output_map: Tuple[Tuple[str, str], ...] = ()
+    rtl_input_widths: Tuple[Tuple[str, int], ...] = ()
+    rtl_input_defaults: Tuple[Tuple[str, int], ...] = ()
+
+    @property
+    def effective_mode(self) -> ProtocolMode:
+        if self.mode is not None:
+            return self.mode
+        return "combinational" if self.clock_port is None else "fixed_latency"
 
 
 @dataclass(frozen=True)
@@ -50,12 +71,28 @@ class VerificationTask:
     rtl_files: Tuple[Path, ...]
     top: str
     protocol: TransactionProtocol
-    ref_spec: PythonRefSpec
+    ref_spec: RefSpec
     duv_wrapper_fn: str
     duv_lean_module: str
     duv_lean_namespace: str
     proof_namespace: str
     soundness_cycles: int = 10_000
+    lean_lib_name: str = "TheoremV"
+    input_filter: Optional[Callable[[Dict[str, int]], bool]] = None
+    defines: Tuple[str, ...] = ()
+    include_dirs: Tuple[Path, ...] = ()
+    use_lean_package: bool = False
+    flatten: bool = False
+
+    @property
+    def lean_dir_name(self) -> str:
+        """Repository-relative Lean workspace directory owning `self.lean_lib_name`."""
+        return lean_dir_for_lib(self.lean_lib_name)
+
+    @property
+    def proofs_dir_hint(self) -> str:
+        """Canonical proofs directory hint for planner/prover prompts."""
+        return f"{self.lean_dir_name}/{self.lean_lib_name}/Proofs/"
 
 
 @dataclass

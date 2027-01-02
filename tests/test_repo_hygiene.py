@@ -123,3 +123,27 @@ def test_no_proprietary_eda_invocations_in_python_sources():
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             hits.extend(find_proprietary_eda_hits(tree, str(py_file.relative_to(REPO_ROOT))))
     assert not hits, f"Proprietary EDA invocations are forbidden (AGENTS.md Contract #1): {hits}"
+
+
+HARDCODED_WORKSPACE_TERNARY_RE = re.compile(r"==\s*['\"]TheoremVPhase3['\"]")
+
+
+def test_no_hardcoded_lean_workspace_ternary_outside_proof_audit():
+    """Real past drift (7ec9139): workspace dir mapping was copy-pasted in 6 places across agent/.
+
+    Use `verification.proof_audit.lean_dir_for_lib` or `VerificationTask.proofs_dir_hint` instead.
+    """
+    hits: list[str] = []
+    for folder in ("compiler", "verification", "agent", "scripts"):
+        for py_file in sorted((REPO_ROOT / folder).rglob("*.py")):
+            rel = py_file.relative_to(REPO_ROOT)
+            if rel.as_posix() == "verification/proof_audit.py":
+                continue
+            for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
+                if HARDCODED_WORKSPACE_TERNARY_RE.search(line):
+                    hits.append(f"{rel}:{lineno}: {line.strip()}")
+    assert not hits, (
+        "Hardcoded `TheoremVPhase3` workspace check found. Use "
+        "`verification.proof_audit.lean_dir_for_lib` or `VerificationTask.proofs_dir_hint`: "
+        f"{hits}"
+    )
