@@ -1,0 +1,59 @@
+{
+  "benchmark": "XiangShan Fudian FADD(8, 24)",
+  "phase": "3.3",
+  "rtl_source": "benchmarks/phase3/generated_rtl/FADD.v",
+  "upstream_commit": "third_party/fudian @ e1bd4695",
+  "ref_source": "lean-phase3/TheoremVPhase3/Ref/SoftFloatF32Add.lean",
+  "ref_upstream_commit": "third_party/berkeley-softfloat-3 @ c7108fe3 (SPECIALIZE_TYPE=RISCV, tininess after rounding)",
+  "rtl_stats": {
+    "modules": 11,
+    "yosys_cells": 468,
+    "unsupported_cells": 0,
+    "generated_lean_files": 12,
+    "generated_lean_loc": 1709
+  },
+  "three_way_differential_gate": {
+    "rtl_vs_duv_vectors": 11445,
+    "rtl_vs_duv_mismatches": 0,
+    "native_vs_ref_vectors": 101445,
+    "native_vs_ref_mismatches": 0,
+    "rtl_vs_native_vectors": 11445,
+    "rtl_vs_native_mismatches": 0,
+    "elapsed_s": 56.83
+  },
+  "ir1_diff_filter": {
+    "vectors": 101445,
+    "duv_vs_ir1_mismatches": 0,
+    "duv_vs_ir1_s": 32.8,
+    "ir1_vs_ref_mismatches": 0,
+    "ir1_vs_ref_s": 4.6
+  },
+  "baselines": {
+    "sby_z3_commutativity_miter": {
+      "tool": "SymbiYosys (sby) + Z3 (smtbmc z3)",
+      "property": "FADD(a, b, rm) == FADD(b, a, rm) (depth 1, combinational)",
+      "note": "Divergence from paper.pdf X-EPIC GalaxFV HEC (open-source baseline)",
+      "timeout_s": 120.0,
+      "elapsed_s": 120.15,
+      "outcome": "TIMEOUT"
+    },
+    "ours_without_speculated_ir": {
+      "tool": "Lean 4 v4.29.0 monolithic bv_decide (unfolding all 119 defs without IR1)",
+      "timeout_s": 120.0,
+      "elapsed_s": 120.0,
+      "exit_code": 124,
+      "outcome": "TIMEOUT"
+    }
+  },
+  "ours_with_speculated_ir": {
+    "end_to_end_theorem": "TheoremVPhase3.Proofs.FudianFadd.EndToEnd.duv_equiv_ref",
+    "precondition": "inp.rm.toNat < 5",
+    "proof_files": 8,
+    "proof_loc": 2253,
+    "theorem_count": 67,
+    "sorry_count": 0,
+    "admit_count": 0,
+    "custom_axioms": 0,
+    "outcome": "PROVED"
+  }
+}
